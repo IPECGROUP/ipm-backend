@@ -131,7 +131,8 @@ export async function GET(r) {
     const dashboardReport = url.searchParams.get("dashboard") === "1";
     if (dashboardReport) { const denied = await requirePagePermission(r, "پیش‌بینی جریان نقدی", "داشبورد مدیریت مالی"); if (denied) return denied; }
     const tenkhahAdmin = dashboardReport ? false : await isTenkhahRequestAdmin(uid);
-    const canViewAllRequests = dashboardReport || tenkhahAdmin || await canDeleteFinancialRecords(uid);
+    const workflowView = url.searchParams.get("workflowView") === "1";
+    const canViewAllRequests = dashboardReport || (!workflowView && (tenkhahAdmin || await canDeleteFinancialRecords(uid)));
     // Beneficiary selection is intentionally independent from administrative
     // role-management access. Return only the profile fields needed by the
     // request form, never users' roles or unit assignments.

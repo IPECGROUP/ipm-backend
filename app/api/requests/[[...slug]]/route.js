@@ -1221,6 +1221,7 @@ export async function GET(req, ctx) {
   const status = url.searchParams.get("status") || "";
   const q = url.searchParams.get("q") || "";
   const view = url.searchParams.get("view") || ""; // mine | inbox
+  const workflowView = url.searchParams.get("workflowView") === "1";
 
   const where = {
     ...(uctx.isSuperAdmin ? superAdminRequestWhere : paymentRequestOnlyWhere),
@@ -1267,7 +1268,7 @@ export async function GET(req, ctx) {
 
   const canDelete = await canDeleteFinancialRecords(userId);
   const rowsWithFlags = rows.map((r) => {
-    const canAct = uctx.isSuperAdmin || canActOnStep({
+    const canAct = (!workflowView && uctx.isSuperAdmin) || canActOnStep({
       row: r,
       userId,
       userRoleKeys: uctx.roleKeys,
@@ -1277,14 +1278,14 @@ export async function GET(req, ctx) {
     });
     const isMine = r.createdById === userId;
     const wasInvolved = wasInvolvedInRequest(r, userId, uctx);
-    const canView = uctx.isSuperAdmin || canDelete || canAct || wasInvolved;
+    const canView = (!workflowView && (uctx.isSuperAdmin || canDelete)) || canAct || wasInvolved;
     return { row: r, canAct, isMine, wasInvolved, canView };
   });
 
   // The super-admin's view is intentionally never narrowed by the UI's
   // "mine" or "inbox" query parameter; it must include every request.
   let filtered = rowsWithFlags;
-  if (dashboardReport || uctx.isSuperAdmin) {
+  if (dashboardReport || (!workflowView && uctx.isSuperAdmin)) {
     filtered = rowsWithFlags;
   } else if (view === "mine") {
     filtered = rowsWithFlags.filter((x) => x.isMine);
