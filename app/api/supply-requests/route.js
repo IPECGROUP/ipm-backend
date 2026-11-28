@@ -747,6 +747,11 @@ export async function GET(req) {
     ? await requirePagePermission(req, "درخواست تأمین", "داشبورد مدیریت تأمین")
     : await requirePagePermission(req, "درخواست تأمین", "نمایش منو");
   if (denied) return denied;
+  const allRequestsView = url.searchParams.get("allRequests") === "1";
+  if (allRequestsView) {
+    const financialDenied = await requirePagePermission(req, "پیش‌بینی جریان نقدی", "داشبورد مدیریت مالی");
+    if (financialDenied) return financialDenied;
+  }
   try {
     const userId = await getUserId(req);
     if (!userId) return json({ error: "unauthorized" }, 401);
@@ -865,6 +870,7 @@ export async function GET(req) {
     const isPlanningMember = isProjectControlContext(userCtx);
     const isProjectManagementMember = isProjectManagementContext(userCtx);
     const cartableOnly = url.searchParams.get("cartable") === "1";
+    const workflowView = url.searchParams.get("workflowView") === "1";
     const colleagueIds = await workflowColleagueIds(prisma, userId);
     colleagueIds.add(Number(userId));
     if (delegatedUserId) colleagueIds.add(delegatedUserId);
@@ -873,6 +879,7 @@ export async function GET(req) {
       : await supplyActionRequestIdsForUser(colleagueIds, rows.map((row) => row.id));
     const canDelete = await canDeleteFinancialRecords(userId);
     const visibleRows = rows.filter((row) => {
+      if (allRequestsView) return true;
       const delegatedAssignee = !!delegatedUserId && Number(row.currentAssigneeUserId) === delegatedUserId;
       const canAct = canActOnSupplyStep({ row, userId, userCtx, mainAdmin }) || (delegatedAssignee && canActOnSupplyStep({ row, userId: delegatedUserId }));
       const currentStep = getCurrentStep(row.historyJson);
@@ -882,10 +889,9 @@ export async function GET(req) {
         ["approved", "rejected"].includes(row.status);
       if (cartableOnly) return canAct && (Number(row.currentAssigneeUserId) === Number(userId) || delegatedAssignee);
       return (
-        canEditAll || canDelete || Number(row.createdById) === Number(userId) ||
+        (!workflowView && (canEditAll || canDelete)) || Number(row.createdById) === Number(userId) ||
         (delegatedUserId && (Number(row.createdById) === delegatedUserId || Number(row.currentAssigneeUserId) === delegatedUserId || hasBeenAssignedToUser(row, delegatedUserId))) ||
-        isPlanningMember ||
-        isProjectManagementMember ||
+        (!workflowView && (isPlanningMember || isProjectManagementMember)) ||
         hasPerformedWorkflowAction(row, userId) || colleagueHandledWorkflow(row.historyJson, colleagueIds) ||
         actionParticipantRequestIds.has(Number(row.id)) ||
         isCompletedCommercialOwner ||
