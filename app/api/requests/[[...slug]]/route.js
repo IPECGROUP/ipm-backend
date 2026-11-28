@@ -1134,7 +1134,6 @@ export async function GET(req, ctx) {
     const reportOptions = {
       where: paymentRequestOnlyWhere,
       orderBy: { id: "desc" },
-      take: 5000,
     };
     const creator = { select: { name: true, username: true, email: true } };
     let rows;
