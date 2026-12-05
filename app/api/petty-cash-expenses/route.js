@@ -707,7 +707,7 @@ export async function POST(request) {
           if (Number(drafts[0].workflow_version) !== Number(body.expectedVersion)) throw new RouteError("workflow_changed", 409);
           await tx.$executeRawUnsafe("DELETE FROM petty_cash_expenses WHERE expense_report_id=$1 AND stage='draft'", draftId);
           if (remainingExpenses.length) {
-            await tx.$executeRawUnsafe("UPDATE petty_cash_expense_reports SET report_name=$1,project_id=$2,draft_payload=jsonb_build_object('reportName',$1::text),workflow_version=workflow_version+1,updated_at=CURRENT_TIMESTAMP WHERE id=$3", reportName, projectId, draftId);
+            await tx.$executeRawUnsafe("UPDATE petty_cash_expense_reports SET report_name=$1::text,project_id=$2,draft_payload=jsonb_build_object('reportName',$1::text),workflow_version=workflow_version+1,updated_at=CURRENT_TIMESTAMP WHERE id=$3", reportName, projectId, draftId);
             await tx.$executeRawUnsafe(`INSERT INTO petty_cash_expenses
               (project_id,expense_date,description,budget_code,amount,currency_type_id,currency_name,currency_amount,exchange_rate,created_by_id,file_name,file_url,files,expense_report_id,stage)
               SELECT $1,x."expenseDate",x.description,x."budgetCode",x.amount::bigint,x."currencyTypeId"::int,x."currencyName",x."currencyAmount"::numeric,x."exchangeRate"::bigint,$2,x."fileName",x."fileUrl",x.files,$3,'draft'
