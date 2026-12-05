@@ -144,6 +144,7 @@ async function ensureRoznegarSchema() {
         "date_ymd" VARCHAR(10) NOT NULL,
         "day_name" VARCHAR(30) NOT NULL,
         "activity" TEXT,
+        "is_hr_admin_entry" BOOLEAN,
         "tag_ids" JSONB,
         "related_doc_ids" JSONB,
         "files" JSONB,
@@ -162,6 +163,7 @@ async function ensureRoznegarSchema() {
       ADD COLUMN IF NOT EXISTS "date_ymd" VARCHAR(10),
       ADD COLUMN IF NOT EXISTS "day_name" VARCHAR(30),
       ADD COLUMN IF NOT EXISTS "activity" TEXT,
+      ADD COLUMN IF NOT EXISTS "is_hr_admin_entry" BOOLEAN,
       ADD COLUMN IF NOT EXISTS "tag_ids" JSONB,
       ADD COLUMN IF NOT EXISTS "related_doc_ids" JSONB,
       ADD COLUMN IF NOT EXISTS "files" JSONB,
@@ -193,6 +195,10 @@ async function ensureRoznegarSchema() {
     await prisma.$executeRawUnsafe(`
       CREATE INDEX IF NOT EXISTS "roznegar_entries_user_id_idx"
       ON "roznegar_entries"("user_id");
+    `);
+    await prisma.$executeRawUnsafe(`
+      CREATE INDEX IF NOT EXISTS "roznegar_entries_is_hr_admin_entry_user_id_idx"
+      ON "roznegar_entries"("is_hr_admin_entry", "user_id");
     `);
     await prisma.$executeRawUnsafe(`
       CREATE INDEX IF NOT EXISTS "roznegar_entries_date_ymd_idx"
@@ -292,6 +298,7 @@ function mapEntry(row) {
     id: row.id,
     project_id: row.projectId,
     user_id: row.userId,
+    is_hr_admin_entry: row.isHrAdminEntry ?? null,
     date_ymd: row.dateYmd,
     day_name: row.dayName,
     activity: row.activity || "",
@@ -324,15 +331,22 @@ export async function GET(req) {
     const dateYmd = String(url.searchParams.get("dateYmd") || url.searchParams.get("date_ymd") || "").trim();
     const confirmedParam = url.searchParams.get("confirmed");
     const activeProjectsOnly = parseBool(url.searchParams.get("activeProjects"), false);
+    const authorParam = String(url.searchParams.get("userId") || url.searchParams.get("user_id") || "").trim();
+    const authorId = Number(authorParam);
+    const hrAdminParam = url.searchParams.get("isHrAdminEntry");
 
     if (projectIdParam && (!Number.isFinite(projectId) || projectId <= 0)) return bad("invalid_project_id");
     if (dateYmd && !validDateYmd(dateYmd)) return bad("invalid_date_ymd");
+    if (authorParam && (!Number.isInteger(authorId) || authorId <= 0)) return bad("invalid_user_id");
+    if (hrAdminParam !== null && !["true", "false"].includes(hrAdminParam)) return bad("invalid_hr_admin_filter");
 
     const where = {
       ...(projectIdParam ? { projectId } : {}),
       ...(dateYmd ? { dateYmd } : {}),
       ...(confirmedParam != null ? { confirmed: parseBool(confirmedParam, false) } : {}),
       ...(activeProjectsOnly ? { project: { isActive: true } } : {}),
+      ...(authorParam ? { userId: authorId } : {}),
+      ...(hrAdminParam !== null ? { isHrAdminEntry: hrAdminParam === "true" } : {}),
     };
 
     const items = await withRoznegarSchema(() =>
@@ -382,12 +396,28 @@ export async function POST(req) {
     if (!validDateYmd(dateYmd)) return bad("invalid_date_ymd");
     if (!dayName) return bad("day_name_required");
 
+    const author = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        units: { select: { unit: { select: { name: true } } } },
+        roles: { select: { role: { select: { units: { select: { unit: { select: { name: true } } } } } } } },
+      },
+    });
+    if (!author) return bad("unauthorized", 401);
+    const unitNames = [
+      ...author.units.map((membership) => membership.unit?.name),
+      ...author.roles.flatMap((appointment) => appointment.role?.units.map((membership) => membership.unit?.name) || []),
+    ];
+    const normalizeUnitName = (name) => String(name || "").replace(/[يى]/g, "ی").replace(/ك/g, "ک").replace(/[\u200c\s]+/g, " ").trim();
+    const isHrAdminEntry = unitNames.some((name) => normalizeUnitName(name) === "منابع انسانی و اداری");
+
     const item = await withRoznegarSchema(() =>
       prisma.roznegarEntry.upsert({
         where: { projectId_userId_dateYmd: { projectId, userId, dateYmd } },
         create: {
           projectId,
           userId,
+          isHrAdminEntry,
           dateYmd,
           dayName,
           activity: activity || null,

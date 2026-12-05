@@ -473,6 +473,7 @@ model RoznegarEntry {
   dateYmd   String   @map("date_ymd") @db.VarChar(10)
   dayName   String   @map("day_name") @db.VarChar(30)
   activity  String?  @db.Text
+  isHrAdminEntry Boolean? @map("is_hr_admin_entry")
 
   tagIds        Json? @map("tag_ids")
   relatedDocIds Json? @map("related_doc_ids")
@@ -491,6 +492,7 @@ model RoznegarEntry {
   @@index([userId])
   @@index([dateYmd])
   @@index([confirmed])
+  @@index([isHrAdminEntry, userId])
   @@map("roznegar_entries")
 }
 
