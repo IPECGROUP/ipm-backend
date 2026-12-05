@@ -26,8 +26,6 @@ export async function GET(request) {
         tagIds: true,
         relatedDocIds: true,
         files: true,
-        project: { select: { name: true, code: true } },
-        user: { select: { name: true, username: true } },
       },
     });
     const tagIds = [...new Set(rows.flatMap((row) => Array.isArray(row.tagIds) ? row.tagIds.map(Number) : []))]
@@ -40,8 +38,6 @@ export async function GET(request) {
       id: row.id,
       dateYmd: row.dateYmd,
       activity: row.activity?.trim() || "",
-      project: row.project,
-      author: row.user.name || row.user.username,
       tags: Array.isArray(row.tagIds) ? row.tagIds.map((id) => tagLabels.get(Number(id))).filter(Boolean) : [],
       documentCount: Array.isArray(row.relatedDocIds) ? row.relatedDocIds.length : 0,
       fileNames: Array.isArray(row.files) ? row.files.map((file) => file?.name).filter((name) => typeof name === "string" && name.trim()) : [],
