@@ -956,7 +956,8 @@ export async function PATCH(request) {
               JSON.stringify(entry.files) !== JSON.stringify(previous.files?.length ? previous.files : [{ name: previous.file_name, url: previous.file_url }])) throw new RouteError("not_allowed", 403);
             continue;
           }
-          const stage = previous?.return_stage || report.initial_stage;
+          // Restart from this report's configured workflow entry point, not the stage that returned it.
+          const stage = report.initial_stage;
           if (!["planning", "project_manager", "finance", "management"].includes(stage)) throw new RouteError("invalid_input", 400);
           if (!roster[stage].length) throw new RouteError("workflow_recipients_missing", 400);
           if (stage === "project_manager" && !roster.project_manager.some((u) => u.id === Number(previous?.project_manager_id))) throw new RouteError("invalid_project_manager", 400);
@@ -977,7 +978,8 @@ export async function PATCH(request) {
           ? [Number(existing.find((expense) => Number(expense.id) === change.id)?.project_manager_id)]
           : (roster[change.toStage] || []).map((user) => user.id)).filter((id) => Number.isInteger(id) && id > 0))];
         await tx.$executeRawUnsafe(`UPDATE petty_cash_expense_reports SET report_name=$1,workflow_version=workflow_version+1,
-          review_history=review_history || $2::jsonb,updated_at=CURRENT_TIMESTAMP WHERE id=$3`, reportName, JSON.stringify([{ userId, action: canEditAll ? "admin_edited" : "resubmitted", changes, assignedToUserIds, at: new Date().toISOString() }]), reportId);
+          review_history=review_history || $2::jsonb,updated_at=CURRENT_TIMESTAMP WHERE id=$3`, reportName,
+        JSON.stringify([{ userId, action: canEditAll ? "admin_edited" : "resubmitted", changes, assignedToUserIds, at: new Date().toISOString() }]), reportId);
       });
       return json({ ok: true, item: { id: reportId } });
     }
