@@ -1,3 +1,4 @@
+import { readPettyCashBalance } from "../../../lib/pettyCashLimit";
 import { workflowColleagueIds } from "../../../lib/workflowUnitVisibility";
 import { canDeleteFinancialRecords } from "../../../lib/deleteAccess";
 import { prisma } from "../../../lib/prisma";
@@ -418,7 +419,7 @@ export async function GET(request) {
         LEFT JOIN "User" beneficiary ON beneficiary.id=COALESCE(t.beneficiary_user_id,t.created_by_id)
         WHERE COALESCE(t.beneficiary_user_id,t.created_by_id)=$1
           AND t.project_id=$2
-          AND (t.status='charged' OR pay.status='approved')
+          AND t.status='charged'
         ORDER BY t.charged_date DESC NULLS LAST,t.created_at DESC,t.id DESC
       `, userId, projectId);
       const items = rows.map((row) => ({ ...row, id: Number(row.id) }));
@@ -429,35 +430,27 @@ export async function GET(request) {
     if (url.searchParams.get("summary") === "mine") {
       const rows = await prisma.$queryRawUnsafe(`
         WITH received AS (
-          SELECT t.project_id AS "projectId",
-            COALESCE(SUM(CASE
-              WHEN t.status='charged' THEN COALESCE(t.charged_amount,0)
-              WHEN pay.status='approved' THEN CASE
-                WHEN COALESCE(pay."cashAmount",0)+COALESCE(pay."creditAmount",0)>0
-                  THEN COALESCE(pay."cashAmount",0)+COALESCE(pay."creditAmount",0)
-                ELSE COALESCE(pay.amount,t.requested_amount,0) END
-              ELSE 0 END),0) AS "receivedAmount"
-          FROM tenkhah_requests t
-          LEFT JOIN "PaymentRequest" pay ON pay.id=t.payment_request_id
-          WHERE COALESCE(t.beneficiary_user_id, t.created_by_id) = $1
-            AND (t.status='charged' OR pay.status='approved')
+          SELECT t.project_id AS "projectId", COALESCE(SUM(t.charged_amount),0) AS "receivedAmount"
+          FROM tenkhah_requests t WHERE COALESCE(t.beneficiary_user_id,t.created_by_id)=$1 AND t.status='charged'
           GROUP BY t.project_id
+        ), expense_sources AS (
+          SELECT e.project_id, e.amount, e.stage='completed' AS approved
+          FROM petty_cash_expenses e WHERE e.created_by_id=$1 AND e.stage NOT IN ('draft','rejected')
+          UNION ALL
+          SELECT t.project_id, e.amount, s.status='completed' AS approved
+          FROM tenkhah_requests t JOIN tenkhah_settlements s ON s.tenkhah_request_id=t.id
+          JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id
+          WHERE COALESCE(t.beneficiary_user_id,t.created_by_id)=$1 AND t.status='charged'
         ), expenses AS (
-          SELECT e.project_id AS "projectId",
-            COALESCE(SUM(e.amount), 0) AS "registeredExpenses",
-            COALESCE(SUM(e.amount) FILTER (
-              WHERE e.stage = 'completed'
-            ), 0) AS "approvedExpenses"
-          FROM petty_cash_expenses e
-           WHERE e.created_by_id = $1 AND e.stage <> 'draft'
-          GROUP BY e.project_id
+          SELECT project_id AS "projectId", SUM(amount) AS "registeredExpenses",
+                 COALESCE(SUM(amount) FILTER (WHERE approved),0) AS "approvedExpenses"
+          FROM expense_sources GROUP BY project_id
         ), totals AS (
           SELECT COALESCE(received."projectId", expenses."projectId") AS "projectId",
-            COALESCE(received."receivedAmount", 0) AS "receivedAmount",
-            COALESCE(expenses."registeredExpenses", 0) AS "registeredExpenses",
-            COALESCE(expenses."approvedExpenses", 0) AS "approvedExpenses"
-          FROM received
-          FULL OUTER JOIN expenses ON expenses."projectId" = received."projectId"
+            COALESCE(received."receivedAmount",0) AS "receivedAmount",
+            COALESCE(expenses."registeredExpenses",0) AS "registeredExpenses",
+            COALESCE(expenses."approvedExpenses",0) AS "approvedExpenses"
+          FROM received FULL OUTER JOIN expenses ON expenses."projectId"=received."projectId"
         )
         SELECT totals."projectId", p.code AS "projectCode", p.name AS "projectName",
           totals."receivedAmount"::text AS "receivedAmount",
@@ -673,29 +666,10 @@ export async function POST(request) {
         }
         const project = await tx.project.findFirst({ where: { id: projectId, isActive: true }, select: { id: true } });
         if (!project) throw new RouteError("active_project_not_found", 404);
-        const [balance] = await tx.$queryRawUnsafe(`
-          SELECT COALESCE((
-            SELECT SUM(CASE
-              WHEN t.status='charged' THEN COALESCE(t.charged_amount,0)
-              WHEN p.status='approved' THEN CASE
-                WHEN COALESCE(p."cashAmount",0)+COALESCE(p."creditAmount",0)>0
-                  THEN COALESCE(p."cashAmount",0)+COALESCE(p."creditAmount",0)
-                ELSE COALESCE(p.amount,t.requested_amount,0)
-              END ELSE 0 END)
-            FROM tenkhah_requests t
-            LEFT JOIN "PaymentRequest" p ON p.id=t.payment_request_id
-            WHERE COALESCE(t.beneficiary_user_id,t.created_by_id)=$1
-          ),0)::text AS "receivedAmount",
-          COALESCE((
-            SELECT SUM(e.amount) FROM petty_cash_expenses e
-            WHERE e.created_by_id=$1 AND e.stage='completed'
-          ),0)::text AS "settledAmount"
-        `, userId);
-        const receivedAmount = BigInt(balance?.receivedAmount || "0");
-        const settledAmount = BigInt(balance?.settledAmount || "0");
-        const availableAmount = receivedAmount > settledAmount ? receivedAmount - settledAmount : 0n;
+        const balance = await readPettyCashBalance(userId, tx);
+        const availableAmount = BigInt(balance.unregisteredBalance);
         const reportAmount = expenses.reduce((sum, expense) => sum + expense.amount, 0n);
-        if (receivedAmount <= 0n || availableAmount <= 0n) throw new RouteError("petty_cash_balance_unavailable", 400);
+        if (availableAmount <= 0n) throw new RouteError("petty_cash_balance_unavailable", 400);
         if (reportAmount > availableAmount) throw new RouteError("petty_cash_balance_exceeded", 400);
         const codes = [...new Set(allExpenses.map((expense) => expense.budgetCode).filter(Boolean))];
         const budgets = await tx.costBreakdownItem.findMany({ where: { projectId, budgetCode: { in: codes } }, select: { budgetCode: true } });
@@ -786,11 +760,17 @@ export async function POST(request) {
     ]);
     if (!project) return json({ error: "active_project_not_found" }, 404);
     if (!budget) return json({ error: "budget_code_not_found" }, 400);
-    const rows = await prisma.$queryRawUnsafe(`
+    const rows = await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock($1)", userId);
+      const balance = await readPettyCashBalance(userId, tx);
+      if (amount > BigInt(balance.unregisteredBalance)) throw new RouteError("petty_cash_balance_exceeded", 400);
+    const rows = await tx.$queryRawUnsafe(`
       INSERT INTO petty_cash_expenses (project_id,expense_date,description,budget_code,amount,created_by_id,file_name,file_url)
       VALUES ($1,$2,$3,$4,$5::bigint,$6,$7,$8)
       RETURNING id
     `, projectId, expenseDate, description, budgetCode, String(amount), userId, fileName, fileUrl);
+      return rows;
+    });
     return json({ ok: true, id: Number(rows[0].id) }, 201);
   } catch (error) {
     console.error("petty_cash_expenses_post_error", error);
@@ -912,6 +892,9 @@ export async function PATCH(request) {
       const roster = await workflowRoster();
       const canEditAll = await isPettyCashAdmin(userId);
       await prisma.$transaction(async (tx) => {
+        const owners = await tx.$queryRawUnsafe("SELECT created_by_id FROM petty_cash_expense_reports WHERE id=$1", reportId);
+        if (!owners.length) throw new RouteError("not_allowed", 403);
+        await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock($1)", Number(owners[0].created_by_id));
         const reports = await tx.$queryRawUnsafe("SELECT * FROM petty_cash_expense_reports WHERE id=$1 FOR UPDATE", reportId);
         const report = reports[0];
         if (!report || (!canEditAll && Number(report.created_by_id) !== userId)) throw new RouteError("not_allowed", 403);
@@ -920,6 +903,13 @@ export async function PATCH(request) {
         if (!canEditAll && !existing.some((e) => e.stage === "revision")) throw new RouteError("not_allowed", 403);
         if (new Set(normalizedEntries.filter((e) => e.id).map((e) => e.id)).size !== normalizedEntries.filter((e) => e.id).length ||
           normalizedEntries.some((entry) => entry.id && !existing.some((e) => Number(e.id) === entry.id))) throw new RouteError("invalid_input", 400);
+        const balance = await readPettyCashBalance(Number(report.created_by_id), tx);
+        const oldRegistered = existing.filter((e) => !['draft', 'rejected'].includes(e.stage)).reduce((sum, e) => sum + BigInt(e.amount), 0n);
+        const newRegistered = normalizedEntries.reduce((sum, entry) => {
+          const previous = existing.find((e) => Number(e.id) === entry.id);
+          return sum + (previous?.stage === 'rejected' ? 0n : entry.amount);
+        }, 0n);
+        if (newRegistered > oldRegistered && newRegistered - oldRegistered > BigInt(balance.unregisteredBalance)) throw new RouteError("petty_cash_balance_exceeded", 400);
         const removed = existing.filter((expense) => !normalizedEntries.some((entry) => entry.id === Number(expense.id)));
         if (!canEditAll && removed.some((expense) => expense.stage !== "revision")) throw new RouteError("not_allowed", 403);
         if (removed.length) {
@@ -969,7 +959,7 @@ export async function PATCH(request) {
             entry.currencyTypeId, entry.currencyName, entry.currencyAmount, String(entry.exchangeRate), JSON.stringify(entry.files));
           } else {
             await tx.$executeRawUnsafe(`INSERT INTO petty_cash_expenses (project_id,expense_date,description,budget_code,amount,created_by_id,file_name,file_url,files,expense_report_id,stage,currency_type_id,currency_name,currency_amount,exchange_rate)
-              VALUES ($1,$2,$3,$4,$5::bigint,$6,$7,$8,$15::jsonb,$9,$10,$11::int,$12,$13::numeric,$14::bigint)`, Number(report.project_id), entry.expenseDate, entry.description, entry.budgetCode, String(entry.amount), userId, entry.fileName, entry.fileUrl, reportId, stage,
+              VALUES ($1,$2,$3,$4,$5::bigint,$6,$7,$8,$15::jsonb,$9,$10,$11::int,$12,$13::numeric,$14::bigint)`, Number(report.project_id), entry.expenseDate, entry.description, entry.budgetCode, String(entry.amount), Number(report.created_by_id), entry.fileName, entry.fileUrl, reportId, stage,
             entry.currencyTypeId, entry.currencyName, entry.currencyAmount, String(entry.exchangeRate), JSON.stringify(entry.files));
           }
           changes.push({ id: entry.id, toStage: stage });
@@ -989,7 +979,15 @@ export async function PATCH(request) {
       const fileUrl = String(body.fileUrl || "").trim() || null;
       if (fileUrl && !/^\/uploads\/petty-cash-expenses\/[a-f0-9-]+\.[a-z0-9]+$/.test(fileUrl)) return json({ error: "invalid_attachment" }, 400);
       if (!id || !projectId || !expenseDate || !description || !budgetCode || amount <= 0n) return json({ error: "invalid_input" }, 400);
-      const changed = await prisma.$executeRawUnsafe("UPDATE petty_cash_expenses SET expense_date=$1,description=$2,budget_code=$3,amount=$4::bigint,file_name=$8,file_url=$9,updated_at=CURRENT_TIMESTAMP WHERE id=$5 AND project_id=$6 AND created_by_id=$7 AND stage='planning' AND expense_report_id IS NULL", expenseDate, description, budgetCode, String(amount), id, projectId, userId, fileName, fileUrl);
+      const changed = await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock($1)", userId);
+        const previous = await tx.$queryRawUnsafe("SELECT amount FROM petty_cash_expenses WHERE id=$1 AND project_id=$2 AND created_by_id=$3 AND stage='planning' AND expense_report_id IS NULL FOR UPDATE", id, projectId, userId);
+        if (!previous.length) return 0;
+        const balance = await readPettyCashBalance(userId, tx);
+        if (amount > BigInt(previous[0].amount) && amount - BigInt(previous[0].amount) > BigInt(balance.unregisteredBalance)) throw new RouteError("petty_cash_balance_exceeded", 400);
+      const changed = await tx.$executeRawUnsafe("UPDATE petty_cash_expenses SET expense_date=$1,description=$2,budget_code=$3,amount=$4::bigint,file_name=$8,file_url=$9,updated_at=CURRENT_TIMESTAMP WHERE id=$5 AND project_id=$6 AND created_by_id=$7 AND stage='planning' AND expense_report_id IS NULL", expenseDate, description, budgetCode, String(amount), id, projectId, userId, fileName, fileUrl);
+        return changed;
+      });
       if (!changed) return json({ error: "not_allowed" }, 403);
       return json({ ok: true });
     }

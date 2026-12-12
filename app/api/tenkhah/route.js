@@ -69,8 +69,11 @@ async function ensure() {
 }
 async function requests(where = "", params = []) {
   return prisma.$queryRawUnsafe(`SELECT t.id,t.request_number AS "requestNumber",t.request_date AS "requestDate",t.project_id AS "projectId",t.requested_amount::text AS "requestedAmount",t.purpose,t.currency,
-    GREATEST(0,(CASE WHEN t.status='charged' THEN COALESCE(t.charged_amount,0) ELSE 0 END)-COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id),0))::text AS "unregisteredBalance",
-    GREATEST(0,(CASE WHEN t.status='charged' THEN COALESCE(t.charged_amount,0) ELSE 0 END)-COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id AND s.status='completed'),0))::text AS "unsettledBalance",
+    ((CASE WHEN t.status='charged' THEN COALESCE(t.charged_amount,0) ELSE 0 END)-COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id),0))::text AS "unregisteredBalance",
+    (COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id),0)-COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id AND s.status='completed'),0))::text AS "unsettledBalance",
+    COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id),0)::text AS "registeredAmount",
+    COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id AND s.status='completed'),0)::text AS "approvedAmount",
+    ((CASE WHEN t.status='charged' THEN COALESCE(t.charged_amount,0) ELSE 0 END)-COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id AND s.status='completed'),0))::text AS "totalOutstandingBalance",
     t.payment_request_id AS "paymentRequestId",t.created_by_id AS "createdById",COALESCE(t.beneficiary_user_id,t.created_by_id) AS "beneficiaryUserId",beneficiary.name AS "beneficiaryName",beneficiary.username AS "beneficiaryUsername",t.project_manager_id AS "projectManagerId",t.finance_user_id AS "financeUserId",t.current_assignee_user_id AS "currentAssigneeUserId",t.stage,t.status,t.workflow_history AS "workflowHistory",t.created_at AS "createdAt",t.manager_approved_date AS "managerApprovedDate",t.project_liquidity::text AS "projectLiquidity",t.charged_date AS "chargedDate",t.charged_amount::text AS "chargedAmount",t.cash_payment_amount::text AS "cashPaymentAmount",t.cash_payment_currency AS "cashPaymentCurrency",t.cash_payment_method AS "cashPaymentMethod",t.credit_payment_amount::text AS "creditPaymentAmount",t.credit_payment_currency AS "creditPaymentCurrency",t.credit_payment_description AS "creditPaymentDescription",p.code AS "projectCode",p.name AS "projectName",creator.name AS "requesterName",creator.username AS "requesterUsername",assignee.name AS "currentAssigneeName" FROM tenkhah_requests t LEFT JOIN projects p ON p.id=t.project_id LEFT JOIN "User" creator ON creator.id=t.created_by_id LEFT JOIN "User" beneficiary ON beneficiary.id=COALESCE(t.beneficiary_user_id,t.created_by_id) LEFT JOIN "User" assignee ON assignee.id=t.current_assignee_user_id ${where} ORDER BY t.created_at DESC`, ...params);
 }
 async function settlements(ids) { if (!ids.length) return []; const data = await prisma.$queryRawUnsafe(`SELECT s.id,s.tenkhah_request_id AS "tenkhahRequestId",s.created_by_id AS "createdById",s.current_assignee_user_id AS "currentAssigneeUserId",s.stage,s.status,u.name AS "currentAssigneeName",u.username AS "currentAssigneeUsername" FROM tenkhah_settlements s LEFT JOIN "User" u ON u.id=s.current_assignee_user_id WHERE s.tenkhah_request_id=ANY($1::int[]) ORDER BY s.created_at DESC`, ids); const es = await prisma.$queryRawUnsafe(`SELECT id,settlement_id AS "settlementId",expense_date AS "expenseDate",description,budget_code AS "budgetCode",amount::text AS amount,file_name AS "fileName",file_url AS "fileUrl" FROM tenkhah_settlement_entries WHERE settlement_id=ANY($1::int[]) ORDER BY id`, data.map(x => x.id)); return data.map(s => ({ ...s, entries: es.filter(e => +e.settlementId === +s.id) })); }
@@ -215,9 +218,7 @@ export async function GET(r) {
         return {
           id,
           name: item?.beneficiaryName || item?.beneficiaryUsername || item?.requesterName || `کاربر #${id}`,
-          receivedAmount: balance.receivedAmount,
-          unregisteredBalance: balance.unregisteredBalance,
-          unsettledBalance: balance.unsettledBalance,
+          ...balance,
         };
       }))
       : undefined;
@@ -235,13 +236,24 @@ export async function POST(r) {
   try {
     await ensure(); const uid = await userIdOf(r); if (!uid) return json({ error: "unauthorized" }, 401); const b = await r.json().catch(() => ({}));
     if (b.action === "create_settlement") {
-      const tid = +b.tenkhahRequestId, next = +b.sendToUserId, entries = Array.isArray(b.entries) ? b.entries : [], t = (await requests("WHERE t.id=$1", [tid]))[0];
+      const tid = +b.tenkhahRequestId, next = +b.sendToUserId, entries = Array.isArray(b.entries) ? b.entries : [];
       const settledAmount = entries.reduce((total, entry) => total + amount(entry.amount), 0n);
-      if (!t || +t.createdById !== uid || !next || !entries.length || settledAmount <= 0n || settledAmount > BigInt(t.unregisteredBalance)) return json({ error: "invalid_settlement" }, 400);
+      if (!next || !entries.length || settledAmount <= 0n) return json({ error: "invalid_settlement" }, 400);
       if (entries.some(e => !String(e.expenseDate || "").trim() || !String(e.budgetCode || "").trim() || amount(e.amount) <= 0n)) return json({ error: "invalid_entry" }, 400);
-      const result = await prisma.$queryRawUnsafe("INSERT INTO tenkhah_settlements (tenkhah_request_id,created_by_id,current_assignee_user_id) VALUES ($1,$2,$3) RETURNING id", tid, uid, next);
-      for (const e of entries) await prisma.$executeRawUnsafe("INSERT INTO tenkhah_settlement_entries (settlement_id,expense_date,description,budget_code,amount,file_name,file_url) VALUES ($1,$2,$3,$4,$5::bigint,$6,$7)", result[0].id, String(e.expenseDate), String(e.description || ""), String(e.budgetCode), String(amount(e.amount)), e.fileName || null, e.fileUrl || null);
-      await prisma.$executeRawUnsafe("UPDATE tenkhah_requests SET unregistered_balance=unregistered_balance-$1::bigint,updated_at=CURRENT_TIMESTAMP WHERE id=$2", String(settledAmount), tid);
+      const result = await prisma.$transaction(async (tx) => {
+        const rows = await tx.$queryRawUnsafe('SELECT created_by_id, COALESCE(beneficiary_user_id,created_by_id) AS beneficiary FROM tenkhah_requests WHERE id=$1', tid);
+        const t = rows[0];
+        if (!t || Number(t.created_by_id) !== uid) return false;
+        await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock($1)", Number(t.beneficiary));
+        const balance = await readPettyCashBalance(Number(t.beneficiary), tx);
+        const requestBalance = await tx.$queryRawUnsafe(`SELECT (CASE WHEN t.status='charged' THEN COALESCE(t.charged_amount,0) ELSE 0 END)-COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id),0) AS available FROM tenkhah_requests t WHERE t.id=$1 FOR UPDATE`, tid);
+        if (settledAmount > BigInt(balance.unregisteredBalance) || settledAmount > BigInt(requestBalance[0].available)) return false;
+        const inserted = await tx.$queryRawUnsafe("INSERT INTO tenkhah_settlements (tenkhah_request_id,created_by_id,current_assignee_user_id) VALUES ($1,$2,$3) RETURNING id", tid, uid, next);
+        for (const e of entries) await tx.$executeRawUnsafe("INSERT INTO tenkhah_settlement_entries (settlement_id,expense_date,description,budget_code,amount,file_name,file_url) VALUES ($1,$2,$3,$4,$5::bigint,$6,$7)", inserted[0].id, String(e.expenseDate), String(e.description || ""), String(e.budgetCode), String(amount(e.amount)), e.fileName || null, e.fileUrl || null);
+        await tx.$executeRawUnsafe("UPDATE tenkhah_requests SET unregistered_balance=unregistered_balance-$1::bigint,updated_at=CURRENT_TIMESTAMP WHERE id=$2", String(settledAmount), tid);
+        return true;
+      });
+      if (!result) return json({ error: "invalid_settlement" }, 400);
       return json({ ok: true }, 201);
     }
     const pid = +b.projectId, selectedRecipientId = +b.projectManagerId, beneficiaryId = +b.beneficiaryUserId, w = amount(b.amount);
