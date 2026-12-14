@@ -1,3 +1,4 @@
+import { InboxContext, notifyAfter } from "../../../lib/notificationEvents";
 import { getAuthenticatedUser } from "../../../lib/security";
 import { supplyDelegatedUserId } from "../../../lib/supplyDelegation";
 import { workflowColleagueIds, colleagueHandledWorkflow } from "../../../lib/workflowUnitVisibility";
@@ -740,10 +741,11 @@ async function userContext(userId) {
   return { user, mainAdmin: isMainAdmin(user) };
 }
 
-export async function GET(req) {
+export async function GET(req, ctx) {
+  const viewer = ctx instanceof InboxContext ? ctx.user : null;
   const url = new URL(req.url);
   const dashboardView = url.searchParams.get("dashboard") === "1";
-  const denied = dashboardView
+  const denied = viewer ? null : dashboardView
     ? await requirePagePermission(req, "درخواست تأمین", "داشبورد مدیریت تأمین")
     : await requirePagePermission(req, "درخواست تأمین", "نمایش منو");
   if (denied) return denied;
@@ -753,10 +755,10 @@ export async function GET(req) {
     if (financialDenied) return financialDenied;
   }
   try {
-    const userId = await getUserId(req);
+    const userId = viewer?.id ?? await getUserId(req);
     if (!userId) return json({ error: "unauthorized" }, 401);
 
-    const authenticatedUser = await getAuthenticatedUser(req);
+    const authenticatedUser = viewer ?? await getAuthenticatedUser(req);
     const delegatedUserId = authenticatedUser && Number(authenticatedUser.id) === Number(userId) ? await supplyDelegatedUserId(prisma, authenticatedUser) : null;
 
     if (url.searchParams.get("nextRecipientsForCreate") === "1") {
@@ -804,6 +806,7 @@ export async function GET(req) {
     const pageSize = Math.min(dashboardView ? 5000 : ownerOnly ? 100 : 500, Math.max(10, Number.isFinite(requestedPageSize) ? Math.trunc(requestedPageSize) : (ownerOnly ? 50 : 500)));
     const where = {
       docId: REQUEST_DOC_ID,
+      ...(viewer ? { currentAssigneeUserId: { in: [userId, delegatedUserId].filter(Boolean) } } : {}),
       ...(ownerOnly ? { createdById: Number(userId) } : {}),
       ...(search ? {
         OR: [
@@ -823,8 +826,7 @@ export async function GET(req) {
           currencyType: { select: { id: true, title: true } },
         },
         orderBy: { id: "desc" },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
+        ...(viewer ? {} : { skip: (page - 1) * pageSize, take: pageSize }),
       }),
       prisma.paymentRequest.count({ where }),
     ]);
@@ -928,7 +930,9 @@ export async function GET(req) {
   }
 }
 
-export async function POST(req) {
+export const POST = notifyAfter("supply", handlePOST);
+
+async function handlePOST(req) {
   const denied = await requirePagePermission(req, "درخواست تأمین", "افزودن");
   if (denied) return denied;
   try {
@@ -1223,7 +1227,9 @@ export async function POST(req) {
   }
 }
 
-export async function PATCH(req) {
+export const PATCH = notifyAfter("supply", handlePATCH);
+
+async function handlePATCH(req) {
   const denied = await requirePagePermission(req, "درخواست تأمین", "نمایش منو");
   if (denied) return denied;
   try {
@@ -1364,7 +1370,9 @@ export async function PATCH(req) {
   }
 }
 
-export async function DELETE(req) {
+export const DELETE = notifyAfter("supply", handleDELETE);
+
+async function handleDELETE(req) {
   try {
     const userId = await getUserId(req);
     if (!userId) return json({ error: "unauthorized" }, 401);

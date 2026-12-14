@@ -184,6 +184,8 @@ model User {
   access   String[]      @default([])
   roles    UserRoleMap[]
   sessions Session[]
+  notifications Notification[]
+  pushSubscriptions PushSubscription[]
   units    UserUnit[]
 
   // Payment Requests relations
@@ -620,4 +622,33 @@ model LiquidityAllocation {
   @@index([createdAt])
   @@index([batchId])
   @@map("liquidity_allocations")
+}
+
+model Notification {
+  id           BigInt    @id @default(autoincrement())
+  userId       Int       @map("user_id")
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  entityType   String    @map("entity_type")
+  entityId     Int       @map("entity_id")
+  eventVersion String    @map("event_version")
+  url          String
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  readAt       DateTime? @map("read_at") @db.Timestamptz(6)
+  pushedAt     DateTime? @map("pushed_at") @db.Timestamptz(6)
+
+  @@unique([userId, entityType, entityId, eventVersion])
+  @@map("ips_notifications")
+}
+
+model PushSubscription {
+  endpoint  String    @id
+  userId    Int       @map("user_id")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  p256dh    String
+  auth      String
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt DateTime? @map("expires_at") @db.Timestamptz(6)
+
+  @@index([userId], map: "ips_push_user")
+  @@map("ips_push_subscriptions")
 }

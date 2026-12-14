@@ -1,3 +1,4 @@
+import { InboxContext, notifyAfter } from "../../../lib/notificationEvents";
 import { readPettyCashBalance } from "../../../lib/pettyCashLimit";
 import { workflowColleagueIds } from "../../../lib/workflowUnitVisibility";
 import { canDeleteFinancialRecords } from "../../../lib/deleteAccess";
@@ -354,6 +355,7 @@ async function isMember(userId, stage) {
 
 function itemFromRow(row) {
   return {
+    updatedAt: row.updatedAt,
     id: Number(row.id), projectId: Number(row.projectId), projectCode: row.projectCode, projectName: row.projectName,
     expenseDate: row.expenseDate, description: row.description, budgetCode: row.budgetCode, amount: String(row.amount),
     fileName: row.fileName || null, fileUrl: row.fileUrl || null, files: row.files?.length ? row.files : row.fileUrl ? [{ name: row.fileName, url: row.fileUrl }] : [],
@@ -377,10 +379,11 @@ function reportFromRow(row) {
   };
 }
 
-export async function GET(request) {
+export async function GET(request, ctx) {
+  const viewer = ctx instanceof InboxContext ? ctx.user : null;
   try {
     await ensureTable();
-    const userId = await userIdOf(request);
+    const userId = viewer?.id ?? await userIdOf(request);
     if (!userId) return json({ error: "unauthorized" }, 401);
     const reportUrl = new URL(request.url);
     if (reportUrl.searchParams.has("expenseReports")) {
@@ -512,7 +515,7 @@ export async function GET(request) {
     const expenseId = Number(url.searchParams.get("expenseId")) || 0;
     if (inbox) {
       const rows = await prisma.$queryRawUnsafe(`
-        SELECT e.id,e.project_id AS "projectId",p.code AS "projectCode",p.name AS "projectName",e.expense_date AS "expenseDate",e.description,e.budget_code AS "budgetCode",e.amount::text AS amount,e.file_name AS "fileName",e.file_url AS "fileUrl",e.files AS "files",
+        SELECT e.id,e.updated_at AS "updatedAt",e.project_id AS "projectId",p.code AS "projectCode",p.name AS "projectName",e.expense_date AS "expenseDate",e.description,e.budget_code AS "budgetCode",e.amount::text AS amount,e.file_name AS "fileName",e.file_url AS "fileUrl",e.files AS "files",
           e.stage,e.planning_status AS "planningStatus",e.planning_by_id AS "planningById",planner.name AS "planningByName",planner.username AS "planningByUsername",e.planning_at AS "planningAt",
           e.project_manager_id AS "projectManagerId",e.project_manager_status AS "projectManagerStatus",e.project_manager_by_id AS "projectManagerById",manager.name AS "projectManagerByName",manager.username AS "projectManagerByUsername",e.project_manager_at AS "projectManagerAt",
           e.created_by_id AS "createdById",creator.name AS "createdByName",creator.username AS "createdByUsername",NULL::int AS "settlementReportId",NULL::text AS "settlementReportNumber"
@@ -532,7 +535,7 @@ export async function GET(request) {
 
     const projectId = Number(url.searchParams.get("projectId")) || 0;
     const rows = await prisma.$queryRawUnsafe(`
-      SELECT e.id,e.project_id AS "projectId",p.code AS "projectCode",p.name AS "projectName",e.expense_date AS "expenseDate",e.description,e.budget_code AS "budgetCode",e.amount::text AS amount,e.file_name AS "fileName",e.file_url AS "fileUrl",e.files AS "files",
+      SELECT e.id,e.updated_at AS "updatedAt",e.project_id AS "projectId",p.code AS "projectCode",p.name AS "projectName",e.expense_date AS "expenseDate",e.description,e.budget_code AS "budgetCode",e.amount::text AS amount,e.file_name AS "fileName",e.file_url AS "fileUrl",e.files AS "files",
         e.stage,e.planning_status AS "planningStatus",e.planning_by_id AS "planningById",planner.name AS "planningByName",planner.username AS "planningByUsername",e.planning_at AS "planningAt",
         e.project_manager_id AS "projectManagerId",e.project_manager_status AS "projectManagerStatus",e.project_manager_by_id AS "projectManagerById",manager.name AS "projectManagerByName",manager.username AS "projectManagerByUsername",e.project_manager_at AS "projectManagerAt",
         e.created_by_id AS "createdById",creator.name AS "createdByName",creator.username AS "createdByUsername",report.id AS "settlementReportId",report.report_number AS "settlementReportNumber"
@@ -555,7 +558,9 @@ export async function GET(request) {
   }
 }
 
-export async function POST(request) {
+export const POST = notifyAfter("cash", handlePOST);
+
+async function handlePOST(request) {
   try {
     await ensureTable();
     const userId = await userIdOf(request);
@@ -780,7 +785,9 @@ export async function POST(request) {
   }
 }
 
-export async function PATCH(request) {
+export const PATCH = notifyAfter("cash", handlePATCH);
+
+async function handlePATCH(request) {
   try {
     await ensureTable();
     const userId = await userIdOf(request);
@@ -1030,7 +1037,9 @@ export async function PATCH(request) {
   }
 }
 
-export async function DELETE(request) {
+export const DELETE = notifyAfter("cash", handleDELETE);
+
+async function handleDELETE(request) {
   try {
     await ensureTable();
     const userId = await userIdOf(request);

@@ -1,3 +1,4 @@
+import { InboxContext, notifyAfter } from "../../../lib/notificationEvents";
 import { getAuthenticatedUser } from "../../../lib/security";
 import { supplyDelegatedUserId } from "../../../lib/supplyDelegation";
 import { NextResponse } from "next/server";
@@ -320,24 +321,26 @@ function statusData(nextStatus, row, history, userId, actorName = "") {
   return { status: "pending", currentAssigneeUserId: assigneeUserId || null };
 }
 
-export async function GET(req) {
+export async function GET(req, ctx) {
+  const viewer = ctx instanceof InboxContext ? ctx.user : null;
   try {
     await ensureSupplyActionStorage();
-    const userId = await getUserId(req);
+    const userId = viewer?.id ?? await getUserId(req);
     if (!userId) return json({ error: "unauthorized" }, 401);
 
     const url = new URL(req.url);
     const requestId = toPositiveInt(url.searchParams.get("requestId") ?? url.searchParams.get("request_id"));
-    const authenticatedUser = await getAuthenticatedUser(req);
+    const authenticatedUser = viewer ?? await getAuthenticatedUser(req);
     const delegatedUserId = authenticatedUser && Number(authenticatedUser.id) === Number(userId) ? await supplyDelegatedUserId(prisma, authenticatedUser) : null;
     const canReadProjectManagement = await isProjectManagementMember(userId);
     const rows = await prisma.paymentRequest.findMany({
       where: {
         docId: REQUEST_DOC_ID,
+        ...(viewer ? { currentAssigneeUserId: userId } : {}),
         ...(requestId ? { id: requestId } : {}),
       },
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
-      ...(requestId ? { take: 1 } : delegatedUserId ? {} : { take: 300 }),
+      ...(requestId ? { take: 1 } : delegatedUserId || viewer ? {} : { take: 300 }),
     });
 
     const actionsMap = await actionsByRequestIds(rows.map((row) => row.id));
@@ -346,6 +349,7 @@ export async function GET(req) {
       supplyActions: actionsMap.get(Number(row.id)) || [],
     }));
     const items = rowsWithProjects
+      .filter(row => !viewer || getCurrentStep(historyOf(row))?.roleKey === COMMERCIAL_STEP)
       .filter((row) => canReadProjectManagement || isSupplyParticipant(row, userId) || (delegatedUserId && isSupplyParticipant(row, delegatedUserId)))
       .map(serialize);
     return json({ ok: true, items });
@@ -355,7 +359,9 @@ export async function GET(req) {
   }
 }
 
-export async function POST(req) {
+export const POST = notifyAfter("supply", handlePOST);
+
+async function handlePOST(req) {
   try {
     await ensureSupplyActionStorage();
     const userId = await getUserId(req);

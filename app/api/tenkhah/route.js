@@ -1,3 +1,4 @@
+import { InboxContext, notifyAfter } from "../../../lib/notificationEvents";
 import { workflowColleagueIds } from "../../../lib/workflowUnitVisibility";
 import { canDeleteFinancialRecords } from "../../../lib/deleteAccess";
 import { prisma } from "../../../lib/prisma";
@@ -68,7 +69,7 @@ async function ensure() {
   return ready;
 }
 async function requests(where = "", params = []) {
-  return prisma.$queryRawUnsafe(`SELECT t.id,t.request_number AS "requestNumber",t.request_date AS "requestDate",t.project_id AS "projectId",t.requested_amount::text AS "requestedAmount",t.purpose,t.currency,
+  return prisma.$queryRawUnsafe(`SELECT t.id,t.updated_at AS "updatedAt",t.request_number AS "requestNumber",t.request_date AS "requestDate",t.project_id AS "projectId",t.requested_amount::text AS "requestedAmount",t.purpose,t.currency,
     ((CASE WHEN t.status='charged' THEN COALESCE(t.charged_amount,0) ELSE 0 END)-COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id),0))::text AS "unregisteredBalance",
     (COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id),0)-COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id AND s.status='completed'),0))::text AS "unsettledBalance",
     COALESCE((SELECT SUM(e.amount) FROM tenkhah_settlements s JOIN tenkhah_settlement_entries e ON e.settlement_id=s.id WHERE s.tenkhah_request_id=t.id),0)::text AS "registeredAmount",
@@ -127,9 +128,10 @@ async function settlementRecipients(stage, excludeId) {
   ).map(u => ({ id: u.id, name: u.name, username: u.username, email: u.email }));
 }
 
-export async function GET(r) {
+export async function GET(r, ctx) {
+  const viewer = ctx instanceof InboxContext ? ctx.user : null;
   try {
-    await ensure(); const uid = await userIdOf(r); if (!uid) return json({ error: "unauthorized" }, 401);
+    await ensure(); const uid = viewer?.id ?? await userIdOf(r); if (!uid) return json({ error: "unauthorized" }, 401);
     const url = new URL(r.url), recipientStage = url.searchParams.get("recipients"), balanceBeneficiaryId = +url.searchParams.get("beneficiaryId");
     const dashboardReport = url.searchParams.get("dashboard") === "1";
     if (dashboardReport) { const denied = await requirePagePermission(r, "پیش‌بینی جریان نقدی", "داشبورد مدیریت مالی"); if (denied) return denied; }
@@ -232,7 +234,9 @@ export async function GET(r) {
   } catch (e) { return json({ error: "internal_error", message: String(e?.message || e) }, 500); }
 }
 
-export async function POST(r) {
+export const POST = notifyAfter("finance", handlePOST);
+
+async function handlePOST(r) {
   try {
     await ensure(); const uid = await userIdOf(r); if (!uid) return json({ error: "unauthorized" }, 401); const b = await r.json().catch(() => ({}));
     if (b.action === "create_settlement") {
@@ -283,7 +287,9 @@ export async function POST(r) {
   } catch (e) { return json({ error: "internal_error", message: String(e?.message || e) }, 500); }
 }
 
-export async function PATCH(r) {
+export const PATCH = notifyAfter("finance", handlePATCH);
+
+async function handlePATCH(r) {
   try {
     await ensure(); const uid = await userIdOf(r), b = await r.json().catch(() => ({}));
     if (b.action === "edit_request") {
@@ -379,7 +385,9 @@ export async function PATCH(r) {
   } catch (e) { return json({ error: "internal_error", message: String(e?.message || e) }, 500); }
 }
 
-export async function DELETE(r) {
+export const DELETE = notifyAfter("finance", handleDELETE);
+
+async function handleDELETE(r) {
   try {
     await ensure();
     const uid = await userIdOf(r);

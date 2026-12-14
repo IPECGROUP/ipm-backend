@@ -1,3 +1,4 @@
+import { InboxContext, notifyAfter } from "../../../../lib/notificationEvents";
 import { workflowColleagueIds, colleagueHandledWorkflow } from "../../../../lib/workflowUnitVisibility";
 import { canDeleteFinancialRecords } from "../../../../lib/deleteAccess";
 // app/api/requests/[[...slug]]/route.js
@@ -1120,15 +1121,16 @@ async function userNameMapForRows(rows = []) {
 
 // --- handlers
 export async function GET(req, ctx) {
+  const viewer = ctx instanceof InboxContext ? ctx.user : null;
   await ensurePaymentRequestCompatibility();
   const slug = await getSlug(ctx);
   const url = new URL(req.url);
   const dashboardReport = slug.length === 0 && url.searchParams.get("dashboard") === "1";
-  const denied = dashboardReport
+  const denied = viewer ? null : dashboardReport
     ? await requirePagePermission(req, "پیش‌بینی جریان نقدی", "داشبورد مدیریت مالی")
     : await requirePagePermission(req, "درخواست پرداخت", "نمایش منو");
   if (denied) return denied;
-  const userId = await getUserId(req);
+  const userId = viewer?.id ?? await getUserId(req);
   if (!userId) return json({ error: "unauthorized" }, 401);
   if (dashboardReport) {
     const reportOptions = {
@@ -1238,6 +1240,20 @@ export async function GET(req, ctx) {
       : {}),
   };
 
+  if (viewer) {
+    // The header needs only current actionable rows, without documents or letters.
+    const candidates = await prisma.paymentRequest.findMany({
+      where: paymentRequestOnlyWhere, orderBy: { id: "desc" },
+      select: { id: true, serial: true, title: true, updatedAt: true, createdById: true,
+        currentAssigneeUserId: true, historyJson: true },
+    });
+    const items = candidates.filter(row => canActOnStep({ row, userId,
+      userUnitNames: uctx.userUnitNames, roleUnitNames: uctx.roleUnitNames,
+      isFinanceAppointmentMember: uctx.isFinanceAppointmentMember,
+    })).map(({ id, serial, title, updatedAt }) => ({ id, serial, title, updatedAt, canAct: true }));
+    return json({ items });
+  }
+
   const listOptions = {
     where,
     orderBy: { id: "desc" },
@@ -1313,7 +1329,9 @@ export async function GET(req, ctx) {
   });
 }
 
-export async function POST(req, ctx) {
+export const POST = notifyAfter("payment", handlePOST);
+
+async function handlePOST(req, ctx) {
   await ensurePaymentRequestCompatibility();
   const denied = await requirePagePermission(req, "درخواست پرداخت", "افزودن");
   if (denied) return denied;
@@ -1646,7 +1664,9 @@ export async function POST(req, ctx) {
   return json({ ok: true, item: normalizeOut(creation.created) }, 201);
 }
 
-export async function PATCH(req, ctx) {
+export const PATCH = notifyAfter("payment", handlePATCH);
+
+async function handlePATCH(req, ctx) {
   await ensurePaymentRequestCompatibility();
   const userId = await getUserId(req);
   if (!userId) return json({ error: "unauthorized" }, 401);
@@ -1782,7 +1802,9 @@ export async function PATCH(req, ctx) {
   return json({ ok: true, item: normalizeOut(result.updated) });
 }
 
-export async function DELETE(req, ctx) {
+export const DELETE = notifyAfter("payment", handleDELETE);
+
+async function handleDELETE(req, ctx) {
   await ensurePaymentRequestCompatibility();
   const userId = await getUserId(req);
   if (!userId) return json({ error: "unauthorized" }, 401);
