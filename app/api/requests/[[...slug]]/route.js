@@ -74,8 +74,12 @@ function hasWorkflowAction(historyJson) {
     ["approved", "rejected", "returned"].includes(entry?.type));
 }
 
+function requesterCanEditAmount(row) {
+  return row?.status === "pending" && !hasWorkflowAction(row.historyJson);
+}
+
 function canEditRequest(row) {
-  if (row?.status === "pending") return !hasWorkflowAction(row.historyJson);
+  if (requesterCanEditAmount(row)) return true;
   return row?.status === "returned" &&
     getCurrentStep(row.historyJson)?.roleKey === ROLE_KEYS.REQUESTER &&
     row.currentAssigneeUserId != null && row.createdById != null &&
@@ -371,6 +375,7 @@ function normalizeOut(row, userNamesById = null) {
     title: row.title,
     description: row.description,
 
+    requesterCanEditAmount: requesterCanEditAmount(row),
     amount: createdMeta.requestAmount ?? bigintToJson(row.amount),
     exchangeRate: createdMeta.exchangeRate ?? null,
     rialAmount: createdMeta.rialAmount ?? bigintToJson(row.amount),
@@ -1706,6 +1711,9 @@ async function handlePATCH(req, ctx) {
   if (data.creditAmount == null) delete data.creditAmount;
 
   const history = Array.isArray(row.historyJson) ? [...row.historyJson] : [];
+  if (monetaryFieldsProvided && row.createdById === userId && !requesterCanEditAmount(row)) {
+    return json({ error: "request_already_processed" }, 409);
+  }
   if (monetaryFieldsProvided) {
     const createdIndex = history.findIndex((entry) => entry?.type === "created");
     const previous = createdIndex >= 0 ? history[createdIndex] : {};
