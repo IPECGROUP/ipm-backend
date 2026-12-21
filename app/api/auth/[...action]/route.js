@@ -2,6 +2,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 import { prisma } from "../../../../lib/prisma";
+import { isHrSupplyMember } from "../../../../lib/hrSupply";
 import { cookies } from "next/headers";
 import crypto from "crypto";
 import { checkLoginCaptcha } from "../../../../lib/captcha.mjs";
@@ -104,10 +105,11 @@ async function readBody(req) {
   }
 }
 
-function safeUser(u) {
+async function safeUser(u) {
   if (!u) return null;
   const { password, passwordHash, ...rest } = u;
-  return rest;
+  const canCreateHrSupply = await isHrSupplyMember(prisma, u.id).catch(() => false);
+  return { ...rest, canCreateHrSupply };
 }
 
 function looksLikeBcryptHash(s) {
@@ -274,7 +276,7 @@ async function handleLogin(request) {
 
   await writeAuditLog({ request, actor: user, action: "login_success", details: { absoluteSessionHours: SESSION_ABSOLUTE_TIMEOUT_SECONDS / 3600 } });
 
-  return json({ ok: true, user: safeUser(user), expiresAt: idleExpiresAt.toISOString(), absoluteExpiresAt: absoluteExpiresAt.toISOString() });
+  return json({ ok: true, user: await safeUser(user), expiresAt: idleExpiresAt.toISOString(), absoluteExpiresAt: absoluteExpiresAt.toISOString() });
 }
 
 async function handleMe(request) {
@@ -310,7 +312,7 @@ async function handleMe(request) {
 
   const activeSession = await touchSession(sess);
   return json({
-    user: safeUser(sess.user),
+    user: await safeUser(sess.user),
     expiresAt: sessionExpiresAt(activeSession)?.toISOString() || null,
     absoluteExpiresAt: activeSession?.absoluteExpiresAt?.toISOString?.() || null,
   });

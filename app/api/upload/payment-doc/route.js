@@ -4,6 +4,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { requirePagePermission } from "../../../../lib/pagePermissions";
+import { getAuthenticatedUser } from "../../../../lib/security";
+import { isHrSupplyMember } from "../../../../lib/hrSupply";
 import { safeOriginalName, validateUpload } from "../../../../lib/uploadSecurity";
 
 export const runtime = "nodejs";
@@ -42,8 +44,10 @@ function safeExtFromName(name = "") {
 
 export async function POST(req) {
   const denied = await requirePagePermission(req, "درخواست پرداخت", "افزودن");
-  if (denied) return denied;
-  const userId = getUserId(req);
+  const supplyUpload = new URL(req.url).searchParams.get("supplyRequest") === "1";
+  const uploader = supplyUpload ? await getAuthenticatedUser(req) : null;
+  if (denied && (!uploader || !await isHrSupplyMember(prisma, uploader.id))) return denied;
+  const userId = supplyUpload ? uploader?.id : getUserId(req);
   if (!userId) return json({ error: "unauthorized" }, 401);
 
   const form = await req.formData();

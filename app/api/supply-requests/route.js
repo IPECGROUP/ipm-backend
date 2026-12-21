@@ -1,6 +1,7 @@
 import { InboxContext, notifyAfter } from "../../../lib/notificationEvents";
 import { getAuthenticatedUser } from "../../../lib/security";
 import { supplyDelegatedUserId } from "../../../lib/supplyDelegation";
+import { hrSupplyRecipients, isHrSupplyMember } from "../../../lib/hrSupply";
 import { participatedInSupplyRequest } from "../../../lib/supplyRequestVisibility";
 import { canDeleteFinancialRecords } from "../../../lib/deleteAccess";
 import { NextResponse } from "next/server";
@@ -559,10 +560,11 @@ function isGeneralProject(project) {
   return normalizeDigits(project?.code).trim() === "100" && normalizeFaText(project?.name).includes("عمومی");
 }
 
-async function findInitialWorkflowUsers(kind, project, excludeUserId = null) {
-  const workflowUsers = await findWorkflowUsers(kind, excludeUserId);
+async function findInitialWorkflowUsers(kind, project, creatorId) {
+  if (await isHrSupplyMember(prisma, creatorId)) return hrSupplyRecipients(prisma);
+  const workflowUsers = await findWorkflowUsers(kind);
   if (!isGeneralProject(project)) return workflowUsers;
-  const managementUsers = await findWorkflowUsers("management", excludeUserId);
+  const managementUsers = await findWorkflowUsers("management");
   return [...workflowUsers, ...managementUsers].filter(
     (user, index, users) => users.findIndex((candidate) => Number(candidate.id) === Number(user.id)) === index
   );
@@ -578,10 +580,18 @@ function serializeWorkflowUsers(users = []) {
   }));
 }
 
-async function requireWorkflowAssignee(kind, selectedUserId, excludeUserId, errorCode) {
+async function usersForNextStep(kind, creatorId) {
+  // Returned requests go back through the same HR recipient restriction.
+  if (kind === SUPPLY_STEP.PROJECT_MANAGER && creatorId) {
+    return findInitialWorkflowUsers(kind, null, creatorId);
+  }
+  return findWorkflowUsers(kind);
+}
+
+async function requireWorkflowAssignee(kind, selectedUserId, creatorId, errorCode) {
   // A requester who has the required assignment may also be selected for the
   // next step, including their own request.
-  const users = await findWorkflowUsers(kind);
+  const users = await usersForNextStep(kind, creatorId);
   if (!users.length) return { error: errorCode };
   const selected = selectedUserId ? users.find((user) => Number(user.id) === Number(selectedUserId)) : null;
   if (!selected) return { error: selectedUserId ? "target_assignee_invalid" : "target_assignee_required" };
@@ -714,6 +724,11 @@ async function userContext(userId) {
   return { user, mainAdmin: isMainAdmin(user) };
 }
 
+async function hrSupplyAccess(req) {
+  const user = await getAuthenticatedUser(req, { touch: false });
+  return user && await isHrSupplyMember(prisma, user.id) ? user : null;
+}
+
 export async function GET(req, ctx) {
   const viewer = ctx instanceof InboxContext ? ctx.user : null;
   const url = new URL(req.url);
@@ -721,14 +736,16 @@ export async function GET(req, ctx) {
   const denied = viewer ? null : dashboardView
     ? await requirePagePermission(req, "درخواست تأمین", "داشبورد مدیریت تأمین")
     : await requirePagePermission(req, "درخواست تأمین", "نمایش منو");
-  if (denied) return denied;
+  if (denied && (dashboardView || url.searchParams.get("users") === "1")) return denied;
+  const hrRequester = denied ? await hrSupplyAccess(req) : null;
+  if (denied && !hrRequester) return denied;
   const allRequestsView = url.searchParams.get("allRequests") === "1";
   if (allRequestsView) {
     const financialDenied = await requirePagePermission(req, "پیش‌بینی جریان نقدی", "داشبورد مدیریت مالی");
     if (financialDenied) return financialDenied;
   }
   try {
-    const userId = viewer?.id ?? await getUserId(req);
+    const userId = viewer?.id ?? hrRequester?.id ?? await getUserId(req);
     if (!userId) return json({ error: "unauthorized" }, 401);
 
     const authenticatedUser = viewer ?? await getAuthenticatedUser(req);
@@ -739,7 +756,7 @@ export async function GET(req, ctx) {
       const targetRoleKey = nextRoleKeyForCreatorContext(creatorCtx);
       if (!targetRoleKey) return json({ targetRoleKey: null, users: [] });
       const project = await resolveProject(toPositiveInt(url.searchParams.get("projectId")));
-      const users = await findInitialWorkflowUsers(targetRoleKey, project);
+      const users = await findInitialWorkflowUsers(targetRoleKey, project, userId);
       return json({ targetRoleKey, users: serializeWorkflowUsers(users) });
     }
 
@@ -755,7 +772,7 @@ export async function GET(req, ctx) {
       const step = getCurrentStep(row.historyJson);
       const targetRoleKey = await nextApproveRoleKeyForRow(row, step);
       if (!targetRoleKey) return json({ targetRoleKey: null, users: [] });
-      const users = await findWorkflowUsers(targetRoleKey);
+      const users = await usersForNextStep(targetRoleKey, row.createdById);
       return json({ targetRoleKey, users: serializeWorkflowUsers(users) });
     }
 
@@ -892,9 +909,10 @@ export const POST = notifyAfter("supply", handlePOST);
 
 async function handlePOST(req) {
   const denied = await requirePagePermission(req, "درخواست تأمین", "افزودن");
-  if (denied) return denied;
+  const hrRequester = denied ? await hrSupplyAccess(req) : null;
+  if (denied && !hrRequester) return denied;
   try {
-    const userId = await getUserId(req);
+    const userId = hrRequester?.id ?? await getUserId(req);
     if (!userId) return json({ error: "unauthorized" }, 401);
 
     const body = await readJson(req);
@@ -931,6 +949,7 @@ async function handlePOST(req) {
       const history = Array.isArray(row.historyJson) ? row.historyJson : [];
       const step = getCurrentStep(history);
       if (!step) return json({ error: "no_active_step" }, 400);
+      if (hrRequester && (step.roleKey !== SUPPLY_STEP.REQUESTER || Number(row.createdById) !== userId)) return denied;
       if (step.roleKey === SUPPLY_STEP.REQUESTER && latestWorkflowAction(history)?.type !== "returned") {
         return json({ error: "forbidden" }, 403);
       }
@@ -1075,7 +1094,7 @@ async function handlePOST(req) {
     const initialTargetRoleKey = nextRoleKeyForCreatorContext(creatorCtxForRouting);
     const initialAssignee = initialTargetRoleKey
       ? await (async () => {
-          const users = await findInitialWorkflowUsers(initialTargetRoleKey, project);
+          const users = await findInitialWorkflowUsers(initialTargetRoleKey, project, userId);
           const selected = users.find((user) => Number(user.id) === Number(targetAssigneeUserId));
           if (!users.length) return { error: "workflow_user_not_found" };
           if (!selected) return { error: targetAssigneeUserId ? "target_assignee_invalid" : "target_assignee_required" };
@@ -1189,9 +1208,10 @@ export const PATCH = notifyAfter("supply", handlePATCH);
 
 async function handlePATCH(req) {
   const denied = await requirePagePermission(req, "درخواست تأمین", "نمایش منو");
-  if (denied) return denied;
+  const hrRequester = denied ? await hrSupplyAccess(req) : null;
+  if (denied && !hrRequester) return denied;
   try {
-    const userId = await getUserId(req);
+    const userId = hrRequester?.id ?? await getUserId(req);
     if (!userId) return json({ error: "unauthorized" }, 401);
 
     const body = await readJson(req);
@@ -1204,6 +1224,7 @@ async function handlePATCH(req) {
       select: { id: true, createdById: true, projectId: true, budgetCode: true, historyJson: true },
     });
     if (!row) return json({ error: "not_found" }, 404);
+    if (hrRequester && (Number(row.createdById) !== userId || body.planningEdit === true)) return denied;
     if (body.planningEdit === true) {
       const userCtx = await userRoleAndUnitContext(userId);
       if (!isProjectControlContext(userCtx)) return json({ error: "forbidden" }, 403);
