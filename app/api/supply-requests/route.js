@@ -1,7 +1,7 @@
 import { InboxContext, notifyAfter } from "../../../lib/notificationEvents";
 import { getAuthenticatedUser } from "../../../lib/security";
 import { supplyDelegatedUserId } from "../../../lib/supplyDelegation";
-import { workflowColleagueIds, colleagueHandledWorkflow } from "../../../lib/workflowUnitVisibility";
+import { participatedInSupplyRequest } from "../../../lib/supplyRequestVisibility";
 import { canDeleteFinancialRecords } from "../../../lib/deleteAccess";
 import { NextResponse } from "next/server";
 import { prisma } from "../../../lib/prisma";
@@ -297,29 +297,6 @@ function ccUserIdsOf(row) {
   return Array.from(ids);
 }
 
-function hasBeenAssignedToUser(row, userId) {
-  const targetUserId = Number(userId);
-  if (!targetUserId) return false;
-  const history = Array.isArray(row?.historyJson) ? row.historyJson : [];
-  return history.some((entry) => {
-    if (!entry || typeof entry !== "object") return false;
-    if (["assignedToUserId", "byUserId", "userId", "actorUserId", "createdById"].some((key) => Number(entry[key]) === targetUserId)) return true;
-    return normalizeIdList(entry.userIds).includes(String(targetUserId));
-  });
-}
-
-// Being named in an assignment record only means a request passed through a
-// user's queue; it does not establish that they actually handled it.  Keep
-// the request detail visible to people who performed a workflow action.
-function hasPerformedWorkflowAction(row, userId) {
-  const targetUserId = Number(userId);
-  if (!targetUserId) return false;
-  return (Array.isArray(row?.historyJson) ? row.historyJson : []).some((entry) =>
-    ["approved", "returned", "rejected"].includes(entry?.type) &&
-    Number(entry?.byUserId) === targetUserId
-  );
-}
-
 async function supplyActionRequestIdsForUser(userIds, requestIds) {
   const ids = Array.from(new Set((requestIds || []).map(Number).filter((id) => id > 0)));
   if (!ids.length) return new Set();
@@ -500,10 +477,6 @@ function includesAny(values, patterns) {
 function isProjectControlContext(ctx) {
   if (ctx?.isProjectControlMember) return true;
   return includesAny([...(ctx?.workflowUnitNames || ctx?.unitNames || []), ...(ctx?.roleNames || [])], ["برنامه ریزی", "برنامه‌ریزی", "کنترل پروژه"]);
-}
-
-function isProjectManagementContext(ctx) {
-  return includesAny([...(ctx?.unitNames || []), ...(ctx?.workflowUnitNames || []), ...(ctx?.roleNames || [])], ["مدیریت پروژه", "project management"]);
 }
 
 function isProjectManagerContext(ctx) {
@@ -870,35 +843,20 @@ export async function GET(req, ctx) {
 
     const userCtx = await userRoleAndUnitContext(userId);
     const isPlanningMember = isProjectControlContext(userCtx);
-    const isProjectManagementMember = isProjectManagementContext(userCtx);
     const cartableOnly = url.searchParams.get("cartable") === "1";
-    const workflowView = url.searchParams.get("workflowView") === "1";
-    const colleagueIds = await workflowColleagueIds(prisma, userId);
-    colleagueIds.add(Number(userId));
-    if (delegatedUserId) colleagueIds.add(delegatedUserId);
+    const participantIds = [Number(userId), delegatedUserId].filter(Boolean);
     const actionParticipantRequestIds = cartableOnly
       ? new Set()
-      : await supplyActionRequestIdsForUser(colleagueIds, rows.map((row) => row.id));
+      : await supplyActionRequestIdsForUser(participantIds, rows.map((row) => row.id));
     const canDelete = await canDeleteFinancialRecords(userId);
     const visibleRows = rows.filter((row) => {
-      if (allRequestsView) return true;
-      const delegatedAssignee = !!delegatedUserId && Number(row.currentAssigneeUserId) === delegatedUserId;
-      const canAct = canActOnSupplyStep({ row, userId, userCtx, mainAdmin }) || (delegatedAssignee && canActOnSupplyStep({ row, userId: delegatedUserId }));
-      const currentStep = getCurrentStep(row.historyJson);
-      const isCompletedCommercialOwner =
-        !currentStep &&
-        Number(row.currentAssigneeUserId) === Number(userId) &&
-        ["approved", "rejected"].includes(row.status);
-      if (cartableOnly) return canAct && (Number(row.currentAssigneeUserId) === Number(userId) || delegatedAssignee);
-      return (
-        (!workflowView && (canEditAll || canDelete)) || Number(row.createdById) === Number(userId) ||
-        (delegatedUserId && (Number(row.createdById) === delegatedUserId || Number(row.currentAssigneeUserId) === delegatedUserId || hasBeenAssignedToUser(row, delegatedUserId))) ||
-        (!workflowView && (isPlanningMember || isProjectManagementMember)) ||
-        hasPerformedWorkflowAction(row, userId) || colleagueHandledWorkflow(row.historyJson, colleagueIds) ||
-        actionParticipantRequestIds.has(Number(row.id)) ||
-        isCompletedCommercialOwner ||
-        (canAct && (Number(row.currentAssigneeUserId) === Number(userId) || delegatedAssignee))
-      );
+      if (cartableOnly) {
+        const delegatedAssignee = !!delegatedUserId && Number(row.currentAssigneeUserId) === delegatedUserId;
+        const canAct = canActOnSupplyStep({ row, userId, userCtx, mainAdmin }) || (delegatedAssignee && canActOnSupplyStep({ row, userId: delegatedUserId }));
+        return canAct && (Number(row.currentAssigneeUserId) === Number(userId) || delegatedAssignee);
+      }
+      return participantIds.some((id) => participatedInSupplyRequest(row, id)) ||
+        actionParticipantRequestIds.has(Number(row.id));
     });
     const finalRows = cartableOnly
       ? visibleRows.filter((row) => {
