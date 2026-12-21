@@ -1,4 +1,4 @@
-import { paymentHistory, paymentHistoryMatches, uniqueLegacyNames } from "../../../../lib/paymentRequestVisibility";
+import { beneficiarySummary, isPaymentBeneficiary, paymentHistory, paymentHistoryMatches, uniqueLegacyNames } from "../../../../lib/paymentRequestVisibility";
 import { InboxContext, notifyAfter } from "../../../../lib/notificationEvents";
 import { canDeleteFinancialRecords } from "../../../../lib/deleteAccess";
 // app/api/requests/[[...slug]]/route.js
@@ -1132,12 +1132,14 @@ export async function GET(req, ctx) {
     // فقط برای عضو مرحلهٔ جاری یا فردی است که قبلاً در همان درخواست درگیر بوده.
     const legacyNames = await uniqueLegacyNames(prisma, [row], userId, uctx, normalizeFaText);
     const canView = assignedToViewer || wasInvolvedInRequest(row, userId, { ...uctx, legacyNames });
+    const isBeneficiary = isPaymentBeneficiary(row, userId, legacyNames);
+    if (!canView && isBeneficiary) return json({ item: beneficiarySummary(normalizeOut(row)) });
     if (!canView) return json({ error: "forbidden" }, 403);
 
     const canAct = uctx.isSuperAdmin || assignedToViewer;
     const userNamesById = await userNameMapForRows([row]);
     const relatedLettersByRequest = await relatedLettersForRows([row]);
-    return json({ item: { ...normalizeOut(row, userNamesById), relatedLetters: relatedLettersByRequest.get(String(row.id)) || [], canAct,
+    return json({ item: { ...normalizeOut(row, userNamesById), isBeneficiary, relatedLetters: relatedLettersByRequest.get(String(row.id)) || [], canAct,
       canEditPlanning: canAct && hasWorkflowUnitForRole({ roleKey: ROLE_KEYS.PROJECT_CONTROL, userUnitNames: uctx.userUnitNames, roleUnitNames: uctx.roleUnitNames }),
       canEditPaymentReceipts: await canDeleteFinancialRecords(userId), canEdit: (await canDeleteFinancialRecords(userId)) || (canEditRequest(row) && (uctx.isSuperAdmin || row.createdById === userId)), canDelete: await canDeleteFinancialRecords(userId) || ((uctx.isSuperAdmin || row.createdById === userId) && !["approved", "rejected", "canceled", "cancelled"].includes(row.status)) } });
   }
@@ -1221,26 +1223,29 @@ export async function GET(req, ctx) {
     const wasInvolved = wasInvolvedInRequest(r, userId, visibilityContext);
     const canView = assignedToViewer || wasInvolved;
     const canAct = (!workflowView && uctx.isSuperAdmin) || assignedToViewer;
-    return { row: r, canAct, isMine, wasInvolved, canView };
+    const isBeneficiary = isPaymentBeneficiary(r, userId, legacyNames);
+    return { row: r, canAct, isMine, wasInvolved, canView, isBeneficiary };
   });
 
   let filtered;
   if (view === "mine") {
-    filtered = rowsWithFlags.filter((x) => x.isMine);
+    filtered = rowsWithFlags.filter((x) => x.isMine || x.isBeneficiary);
   } else if (view === "inbox") {
     // Returned requests are assigned back to their creator. The creator is
     // both `isMine` and the person who must act next, so actionable rows must
     // not be excluded from this view.
     filtered = rowsWithFlags.filter((x) => x.canView && (x.canAct || (!x.isMine && x.wasInvolved)));
   } else {
-    filtered = rowsWithFlags.filter((x) => x.canView);
+    filtered = rowsWithFlags.filter((x) => x.canView || x.isBeneficiary);
   }
 
-  const userNamesById = await userNameMapForRows(filtered.map((x) => x.row));
-  const relatedLettersByRequest = await relatedLettersForRows(filtered.map((x) => x.row));
+  const workflowRows = filtered.filter((x) => x.canView).map((x) => x.row);
+  const userNamesById = await userNameMapForRows(workflowRows);
+  const relatedLettersByRequest = await relatedLettersForRows(workflowRows);
   return json({
-    items: filtered.map((x) => ({
+    items: filtered.map((x) => !x.canView ? beneficiarySummary(normalizeOut(x.row)) : ({
       ...normalizeOut(x.row, userNamesById),
+      isBeneficiary: x.isBeneficiary,
       relatedLetters: relatedLettersByRequest.get(String(x.row.id)) || [],
       canAct: x.canAct,
        canEditPlanning: x.canAct && hasWorkflowUnitForRole({ roleKey: ROLE_KEYS.PROJECT_CONTROL, userUnitNames: uctx.userUnitNames, roleUnitNames: uctx.roleUnitNames }),
