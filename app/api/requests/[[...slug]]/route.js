@@ -1,5 +1,5 @@
+import { paymentHistory, paymentHistoryMatches, uniqueLegacyNames } from "../../../../lib/paymentRequestVisibility";
 import { InboxContext, notifyAfter } from "../../../../lib/notificationEvents";
-import { workflowColleagueIds, colleagueHandledWorkflow } from "../../../../lib/workflowUnitVisibility";
 import { canDeleteFinancialRecords } from "../../../../lib/deleteAccess";
 // app/api/requests/[[...slug]]/route.js
 import { prisma } from "../../../../lib/prisma";
@@ -52,16 +52,6 @@ const paymentRequestOnlyWhere = {
   OR: [
     { docId: null },
     { docId: { notIn: [SUPPLY_REQUEST_DOC_ID, TENKHAH_REQUEST_DOC_ID] } },
-  ],
-};
-
-// Supply requests share this table but normally stay in their own cartable.
-// The dedicated super-admin may inspect them here as well. Tenkhah remains in
-// its dedicated UI to avoid a duplicate row.
-const superAdminRequestWhere = {
-  OR: [
-    { docId: null },
-    { docId: { not: TENKHAH_REQUEST_DOC_ID } },
   ],
 };
 
@@ -725,85 +715,13 @@ function getCurrentStep(historyJson) {
   return null;
 }
 
-function legacyHistoryMentionsUser(entry, userId, knownNames) {
-  const seen = new Set();
-  const personKey = /(user|actor|assignee|approved|handled|performed|createdby|byuser|requester|owner)/i;
-  const idKey = /(^id$|_id$|id$)/i;
-  const nameKey = /(name|username|full_name|fullName)/i;
-
-  function scan(value, key = "", insidePerson = false) {
-    if (value == null) return false;
-    if (typeof value !== "object") {
-      if (insidePerson && idKey.test(key) && Number(value) === userId) return true;
-      return insidePerson && nameKey.test(key) && knownNames.has(normalizeFaText(value));
-    }
-    if (seen.has(value)) return false;
-    seen.add(value);
-    return Object.entries(value).some(([childKey, childValue]) =>
-      scan(childValue, childKey, insidePerson || personKey.test(childKey))
-    );
-  }
-
-  return scan(entry);
-}
-
-function wasInvolvedInRequest(row, userId, { userUnitNames = [], roleUnitNames = [], isFinanceAppointmentMember = false, actorName = "", userName = "", colleagueIds = new Set() } = {}) {
+function wasInvolvedInRequest(row, userId, { userUnitNames = [], roleUnitNames = [], isFinanceAppointmentMember = false, legacyNames } = {}) {
   const targetId = Number(userId);
-  if (!Number.isFinite(targetId) || !row) return false;
+  if (!Number.isSafeInteger(targetId) || targetId <= 0 || !row) return false;
   if (Number(row.createdById) === targetId || Number(row.currentAssigneeUserId) === targetId) return true;
+  const history = paymentHistory(row);
+  if (history.some((entry) => paymentHistoryMatches(entry, targetId, legacyNames))) return true;
 
-  // The first version of the workflow saved a JSON object for some rows,
-  // whereas newer rows save an array.  Treat both as history records.
-  const history = Array.isArray(row.historyJson)
-    ? row.historyJson
-    : (row.historyJson && typeof row.historyJson === "object" ? [row.historyJson] : []);
-  // Keep old requests visible too. Earlier workflow versions used several
-  // different field names for the actor/assignee in historyJson, so only
-  // checking the current names made historical requests disappear from the
-  // tables of people who had already acted on them.
-  const involvedByUser = history.some((entry) => [
-    entry?.byUserId,
-    entry?.assignedToUserId,
-    entry?.targetAssigneeUserId,
-    entry?.assigneeUserId,
-    entry?.userId,
-    entry?.actorId,
-    entry?.actorUserId,
-    entry?.performedByUserId,
-    entry?.approvedByUserId,
-    entry?.handledByUserId,
-    entry?.assigned_to_user_id,
-    entry?.target_assignee_user_id,
-    entry?.user_id,
-    entry?.actor?.id,
-    entry?.user?.id,
-    entry?.assignee?.id,
-    entry?.assignedTo?.id,
-    entry?.performedBy?.id,
-  ].some((value) => Number(value) === targetId));
-  if (involvedByUser) return true;
-
-  // Some pre-workflow records kept only the actor's name. Match it against
-  // the logged-in user's persisted name/username after Persian normalization
-  // so those requests are restored without granting access to unrelated users.
-  const knownNames = new Set([actorName, userName].map(normalizeFaText).filter(Boolean));
-  const involvedByLegacyName = knownNames.size && history.some((entry) => [
-    entry?.actorName,
-    entry?.userName,
-    entry?.performedByName,
-    entry?.approvedByName,
-    entry?.handledByName,
-    entry?.actor?.name,
-    entry?.user?.name,
-  ].some((value) => knownNames.has(normalizeFaText(value))));
-  if (involvedByLegacyName) return true;
-
-  // Some early records used nested, snake_case action objects.  Scan only
-  // user/actor-like branches, so a project or document id can never grant
-  // visibility accidentally.
-  if (history.some((entry) => legacyHistoryMentionsUser(entry, targetId, knownNames))) return true;
-
-  if (colleagueHandledWorkflow(history, colleagueIds)) return true;
   // Unit queues remain visible after their step has advanced.
   return history.some((entry) => entry?.type === "step_set" && isSharedUnitRole(entry.assignedToUnit) &&
     (entry.assignedToUnit === ROLE_KEYS.ACCOUNTING ? isFinanceAppointmentMember :
@@ -1097,7 +1015,6 @@ async function getUserContext(req, userId) {
     userUnitNames,
     roleUnitNames,
     isFinanceAppointmentMember,
-    colleagueIds: await workflowColleagueIds(prisma, userId),
     roleNames,
     roleKeys: detectUserRoleKeys(roleNames),
   };
@@ -1202,8 +1119,8 @@ export async function GET(req, ctx) {
       where: { id },
       include: { createdBy: { select: { name: true, username: true, email: true } } },
     });
-    if (!row || (isSupplyRequest(row) && !uctx.isSuperAdmin)) return json({ error: "not_found" }, 404);
-    const canAct = uctx.isSuperAdmin || canActOnStep({
+    if (!row || isSupplyRequest(row)) return json({ error: "not_found" }, 404);
+    const assignedToViewer = canActOnStep({
       row,
       userId,
       userRoleKeys: uctx.roleKeys,
@@ -1213,9 +1130,11 @@ export async function GET(req, ctx) {
     });
     // دسترسی مدیریتی نباید کارتابل مرحله‌ای را دور بزند. مشاهدهٔ درخواست
     // فقط برای عضو مرحلهٔ جاری یا فردی است که قبلاً در همان درخواست درگیر بوده.
-    const canView = uctx.isSuperAdmin || await canDeleteFinancialRecords(userId) || canAct || wasInvolvedInRequest(row, userId, uctx);
+    const legacyNames = await uniqueLegacyNames(prisma, [row], userId, uctx, normalizeFaText);
+    const canView = assignedToViewer || wasInvolvedInRequest(row, userId, { ...uctx, legacyNames });
     if (!canView) return json({ error: "forbidden" }, 403);
 
+    const canAct = uctx.isSuperAdmin || assignedToViewer;
     const userNamesById = await userNameMapForRows([row]);
     const relatedLettersByRequest = await relatedLettersForRows([row]);
     return json({ item: { ...normalizeOut(row, userNamesById), relatedLetters: relatedLettersByRequest.get(String(row.id)) || [], canAct,
@@ -1231,7 +1150,7 @@ export async function GET(req, ctx) {
   const workflowView = url.searchParams.get("workflowView") === "1";
 
   const where = {
-    ...(uctx.isSuperAdmin ? superAdminRequestWhere : paymentRequestOnlyWhere),
+    AND: [paymentRequestOnlyWhere],
     ...(scope ? { scope } : {}),
     ...(status ? { status } : {}),
     ...(q
@@ -1265,7 +1184,6 @@ export async function GET(req, ctx) {
     // Historical cartables must include older requests too; the former 500-row
     // cap could hide a user's earlier workflow items before involvement was
     // evaluated.
-    take: 5000,
   };
   let rows;
   try {
@@ -1288,8 +1206,10 @@ export async function GET(req, ctx) {
   }
 
   const canDelete = await canDeleteFinancialRecords(userId);
+  const legacyNames = await uniqueLegacyNames(prisma, rows, userId, uctx, normalizeFaText);
+  const visibilityContext = { ...uctx, legacyNames };
   const rowsWithFlags = rows.map((r) => {
-    const canAct = (!workflowView && uctx.isSuperAdmin) || canActOnStep({
+    const assignedToViewer = canActOnStep({
       row: r,
       userId,
       userRoleKeys: uctx.roleKeys,
@@ -1298,23 +1218,20 @@ export async function GET(req, ctx) {
       isFinanceAppointmentMember: uctx.isFinanceAppointmentMember,
     });
     const isMine = r.createdById === userId;
-    const wasInvolved = wasInvolvedInRequest(r, userId, uctx);
-    const canView = (!workflowView && (uctx.isSuperAdmin || canDelete)) || canAct || wasInvolved;
+    const wasInvolved = wasInvolvedInRequest(r, userId, visibilityContext);
+    const canView = assignedToViewer || wasInvolved;
+    const canAct = (!workflowView && uctx.isSuperAdmin) || assignedToViewer;
     return { row: r, canAct, isMine, wasInvolved, canView };
   });
 
-  // The super-admin's view is intentionally never narrowed by the UI's
-  // "mine" or "inbox" query parameter; it must include every request.
-  let filtered = rowsWithFlags;
-  if (dashboardReport || (!workflowView && uctx.isSuperAdmin)) {
-    filtered = rowsWithFlags;
-  } else if (view === "mine") {
+  let filtered;
+  if (view === "mine") {
     filtered = rowsWithFlags.filter((x) => x.isMine);
   } else if (view === "inbox") {
     // Returned requests are assigned back to their creator. The creator is
     // both `isMine` and the person who must act next, so actionable rows must
     // not be excluded from this view.
-    filtered = rowsWithFlags.filter((x) => x.canAct || (!x.isMine && x.wasInvolved));
+    filtered = rowsWithFlags.filter((x) => x.canView && (x.canAct || (!x.isMine && x.wasInvolved)));
   } else {
     filtered = rowsWithFlags.filter((x) => x.canView);
   }
