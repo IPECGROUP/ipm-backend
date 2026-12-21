@@ -173,10 +173,11 @@ export async function GET(r, ctx) {
       : "";
     const historicalFinanceWhere = financeMember ? " OR COALESCE(t.workflow_history,'[]'::jsonb) @> '[{\"assignedToUnit\":\"finance\"}]'::jsonb" : "";
     const historicalManagementWhere = managementMember ? " OR COALESCE(t.workflow_history,'[]'::jsonb) @> '[{\"assignedToUnit\":\"management\"}]'::jsonb" : "";
-    // The payment page uses personal assignments and actions. The separate
-    // petty-cash registry also includes beneficiaries and unit colleagues.
+    // Beneficiaries can view their requests in the payment table without
+    // receiving a new inbox assignment or approval rights.
     const extraVisibility = workflowView
-      ? ` OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(t.workflow_history,'[]'::jsonb)) h
+      ? `${inbox ? "" : " OR t.beneficiary_user_id=$1"}
+          OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(t.workflow_history,'[]'::jsonb)) h
           WHERE h->>'assignedToUserId'=$1::int::text OR h->>'byUserId'=$1::int::text)`
       : ` OR COALESCE(t.beneficiary_user_id,t.created_by_id)=$1
           OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(t.workflow_history,'[]'::jsonb)) h

@@ -20,6 +20,18 @@ const expenseFiles = (entry) => Array.isArray(entry.files) && entry.files.length
 const validExpenseFiles = (files) => files.length > 0 && files.length <= 20 && files.every((file) =>
   file.name && file.name.length <= 180 && attachmentUrlPattern.test(file.url));
 
+// Keep incomplete rows out of the expense ledger until submission.
+function draftRows(entries) {
+  return entries.map((entry, index) => {
+    const files = entry.files?.length || entry.fileUrl ? expenseFiles(entry) : [];
+    if (files.length && !validExpenseFiles(files)) throw new RouteError("invalid_attachment");
+    const fields = Object.fromEntries(["expenseDate", "description", "budgetCode", "amount", "currencyName", "currencyAmount", "exchangeRate"]
+      .map((key) => [key, String(entry[key] ?? "")]));
+    return { ...fields, files, id: index + 1, stage: "draft", currencyTypeId: Number(entry.currencyTypeId) || null,
+      entryMode: entry.entryMode === "expense" || fields.budgetCode ? "expense" : "return" };
+  });
+}
+
 class RouteError extends Error {
   constructor(code, status = 400) {
     super(code);
@@ -248,6 +260,12 @@ async function ensureTable() {
     await prisma.$executeRawUnsafe("ALTER TABLE petty_cash_expense_reports ADD COLUMN IF NOT EXISTS review_notes TEXT NOT NULL DEFAULT ''");
     await prisma.$executeRawUnsafe("ALTER TABLE petty_cash_expense_reports ADD COLUMN IF NOT EXISTS initial_stage VARCHAR(32) NOT NULL DEFAULT 'planning'");
     await prisma.$executeRawUnsafe("ALTER TABLE petty_cash_expense_reports ADD COLUMN IF NOT EXISTS draft_payload JSONB NOT NULL DEFAULT '{}'::jsonb");
+    await prisma.$executeRawUnsafe("ALTER TABLE petty_cash_expense_reports ALTER COLUMN project_id DROP NOT NULL");
+    await prisma.$executeRawUnsafe(`DO $$ BEGIN
+      ALTER TABLE petty_cash_expense_reports ADD CONSTRAINT petty_cash_report_project_required
+        CHECK (initial_stage = 'draft' OR project_id IS NOT NULL);
+      EXCEPTION WHEN duplicate_object THEN NULL;
+    END $$`);
     await prisma.$executeRawUnsafe("ALTER TABLE petty_cash_expense_reports ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP");
     await prisma.$executeRawUnsafe("ALTER TABLE petty_cash_expenses ADD COLUMN IF NOT EXISTS return_stage VARCHAR(32)");
     await prisma.$executeRawUnsafe("ALTER TABLE petty_cash_expenses ADD COLUMN IF NOT EXISTS review_status VARCHAR(20) NOT NULL DEFAULT 'pending'");
@@ -312,7 +330,7 @@ async function expenseReportsFor(userId, roster, inbox = false) {
     SELECT r.id,r.report_name AS "reportName",r.report_number AS "reportNumber",r.document_type AS "documentType",r.project_id AS "projectId",r.created_at AS "createdAt",
       r.created_by_id AS "createdById",r.initial_stage AS "initialStage",r.draft_payload AS "draftPayload",r.workflow_version AS version,r.review_history AS "historyJson",r.review_notes AS "reviewNotes",r.updated_at AS "updatedAt",
       p.code AS "projectCode",p.name AS "projectName",creator.name AS "createdByName",creator.username AS "createdByUsername"
-    FROM petty_cash_expense_reports r INNER JOIN projects p ON p.id=r.project_id
+    FROM petty_cash_expense_reports r LEFT JOIN projects p ON p.id=r.project_id
     LEFT JOIN "User" creator ON creator.id=r.created_by_id
     WHERE r.created_by_id=$1 AND r.initial_stage='draft'
   `, userId);
@@ -333,7 +351,9 @@ async function expenseReportsFor(userId, roster, inbox = false) {
   const actors = actorIds.length ? await prisma.user.findMany({ where: { id: { in: actorIds } }, select: { id: true, name: true, username: true } }) : [];
   const actorNames = new Map(actors.map((actor) => [actor.id, actor.name || actor.username || `کاربر ${actor.id}`]));
   return allReports.map((report) => {
-    const items = expenses.filter((e) => Number(e.reportId) === Number(report.id)).map((e) => ({ ...e, id: Number(e.id),
+    const { rows, writer, sequence, ...draftPayload } = report.draftPayload || {};
+    const items = report.initialStage === "draft" && Array.isArray(rows) ? rows
+      : expenses.filter((e) => Number(e.reportId) === Number(report.id)).map((e) => ({ ...e, id: Number(e.id),
       files: e.files?.length ? e.files : e.fileUrl ? [{ name: e.fileName, url: e.fileUrl }] : [], canAct: canReviewExpense(e, userId, roster) }));
     const canRevise = Number(report.createdById) === userId && items.some((e) => e.stage === "revision");
     const canAct = items.some((e) => e.canAct);
@@ -345,7 +365,7 @@ async function expenseReportsFor(userId, roster, inbox = false) {
         || (roster.management.some((u) => u.id === userId) && (entry.stage === "management" || entry.changes?.some((change) => change.toStage === "management"))));
     const { creatorDecision, notificationVersion } = report.initialStage === "draft"
       ? { creatorDecision: null, notificationVersion: null } : reportNotificationState(report, items, userId, canAct);
-    return { ...report, id: Number(report.id), historyJson: history.map((entry) => ({ ...entry, actorName: actorNames.get(Number(entry.userId)) || null })), canAct, canRevise, canEdit: canEditAll || canRevise || (report.initialStage === "draft" && Number(report.createdById) === userId), canDelete: canDelete || canRevise || (report.initialStage === "draft" && Number(report.createdById) === userId), wasSentToMe, creatorDecision, notificationVersion, items, notificationTarget: "petty_cash_report", title: report.reportName, requestNumber: report.reportNumber || report.reportName };
+    return { ...report, draftPayload, id: Number(report.id), historyJson: history.map((entry) => ({ ...entry, actorName: actorNames.get(Number(entry.userId)) || null })), canAct, canRevise, canEdit: canEditAll || canRevise || (report.initialStage === "draft" && Number(report.createdById) === userId), canDelete: canDelete || canRevise || (report.initialStage === "draft" && Number(report.createdById) === userId), wasSentToMe, creatorDecision, notificationVersion, items, notificationTarget: "petty_cash_report", title: report.reportName, requestNumber: report.reportNumber || report.reportName };
   }).filter((report) => !inbox || report.canAct || report.canRevise || report.creatorDecision);
 }
 
@@ -558,22 +578,26 @@ export async function GET(request, ctx) {
   }
 }
 
-export const POST = notifyAfter("cash", handlePOST);
+const postWithNotifications = notifyAfter("cash", handlePOST);
 
-async function handlePOST(request) {
+export async function POST(request) {
+  const body = await request.json().catch(() => ({}));
+  // Private saves must not trigger inbox broadcasts and push processing.
+  return body.action === "save_expense_draft" ? handlePOST(request, body) : postWithNotifications(request, body);
+}
+
+async function handlePOST(request, body) {
   try {
     await ensureTable();
     const userId = await userIdOf(request);
     if (!userId) return json({ error: "unauthorized" }, 401);
-    const body = await request.json().catch(() => ({}));
     if (body.action === "save_expense_draft") {
-      const projectId = Number(body.projectId), reportName = String(body.reportName || "").trim();
+      if (body.ownerId != null && Number(body.ownerId) !== userId) return json({ error: "not_allowed" }, 403);
+      const projectId = Number(body.projectId) || null, reportName = String(body.reportName || "").trim();
       const reportId = Number(body.reportId) || 0;
       const submissionKey = String(body.submissionKey || "");
       const entries = Array.isArray(body.items) ? body.items : [];
-      if (!Number.isInteger(projectId) || projectId <= 0 || reportName.length > 180 ||
-        !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(submissionKey) ||
-        entries.length > 500) return json({ error: "invalid_report" }, 400);
+      if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(submissionKey)) return json({ error: "invalid_report" }, 400);
       const rawForm = body.draftPayload?.form || {};
       const form = Object.fromEntries(["expenseDate", "description", "budgetCode", "amount", "currencyTypeId", "exchangeRate"]
         .map((key) => [key, String(rawForm[key] || "").slice(0, key === "description" ? 2000 : 180)]));
@@ -581,56 +605,47 @@ async function handlePOST(request) {
         name: String(file?.name || "").trim(), url: String(file?.url || "").trim(),
       })) : [];
       if (attachments.length && !validExpenseFiles(attachments)) return json({ error: "invalid_attachment" }, 400);
-      const draftPayload = { reportName, form, attachments, manualEntryOpen: Boolean(body.draftPayload?.manualEntryOpen),
+      const sequence = Number.isSafeInteger(body.sequence) && body.sequence > 0 ? body.sequence : 0;
+      const draftPayload = { writer: submissionKey, sequence, rows: draftRows(entries), reportName, form, attachments, manualEntryOpen: Boolean(body.draftPayload?.manualEntryOpen),
         entryMode: body.draftPayload?.entryMode === "return" ? "return" : "expense",
         editingExpenseId: Number(body.draftPayload?.editingExpenseId) || null,
         editingExpenseIndex: Number.isInteger(body.draftPayload?.editingExpenseIndex) && body.draftPayload.editingExpenseIndex >= 0
           ? body.draftPayload.editingExpenseIndex : null };
-      const expenses = entries.map((entry) => ({ expenseDate: normalizeDigits(entry.expenseDate).trim(),
-        description: String(entry.description || "").trim(), budgetCode: String(entry.budgetCode || "").trim(),
-        ...expenseMoney(entry), files: expenseFiles(entry) }));
-      if (expenses.some((expense) => !/^\d{4}[/-](0[1-9]|1[0-2])[/-](0[1-9]|[12]\d|3[01])$/.test(expense.expenseDate) ||
-        !expense.description || expense.budgetCode.length > 80 || !expense.valid || expense.amount <= 0n ||
-        expense.amount > 9223372036854775807n || !validExpenseFiles(expense.files))) return json({ error: "required_expense_fields" }, 400);
-      const currencyIds = [...new Set(expenses.map((expense) => expense.currencyTypeId).filter(Boolean))];
-      const currencies = currencyIds.length ? await prisma.currencyType.findMany({ where: { id: { in: currencyIds } }, select: { id: true, title: true } }) : [];
-      if (currencies.length !== currencyIds.length || currencies.some((currency) => /ریال|rial|﷼/i.test(currency.title))) return json({ error: "invalid_currency" }, 400);
-      const currencyNames = new Map(currencies.map((currency) => [currency.id, currency.title]));
-      expenses.forEach((expense) => { expense.currencyName = expense.currencyTypeId ? currencyNames.get(expense.currencyTypeId) : "ریال";
-        expense.fileName = expense.files[0].name; expense.fileUrl = expense.files[0].url; });
+
       const report = await prisma.$transaction(async (tx) => {
         await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock($1)", userId);
-        if (!reportId) {
-          const existing = await tx.$queryRawUnsafe("SELECT id,created_by_id,initial_stage,workflow_version FROM petty_cash_expense_reports WHERE submission_key=$1::uuid", submissionKey);
-          if (existing.length) {
-            if (Number(existing[0].created_by_id) !== userId || existing[0].initial_stage !== "draft") throw new RouteError("not_allowed", 403);
-            return { id: Number(existing[0].id), stage: "draft", version: Number(existing[0].workflow_version) };
-          }
-        }
-        const project = await tx.project.findFirst({ where: { id: projectId, isActive: true }, select: { id: true } });
-        if (!project) throw new RouteError("active_project_not_found", 404);
-        const codes = [...new Set(expenses.map((expense) => expense.budgetCode).filter(Boolean))];
-        const budgets = await tx.costBreakdownItem.findMany({ where: { projectId, budgetCode: { in: codes } }, select: { budgetCode: true } });
-        if (codes.some((code) => !budgets.some((budget) => budget.budgetCode === code))) throw new RouteError("budget_code_not_found", 400);
+        // A lost response can leave the client with an earlier version or no id.
+        // Only the same editor may advance its own sequence in that case.
+        const [existing] = await tx.$queryRawUnsafe(`SELECT id, created_by_id, initial_stage, workflow_version,
+          draft_payload->>'writer' AS writer, draft_payload->>'sequence' AS sequence
+          FROM petty_cash_expense_reports WHERE ${reportId ? "id=$1" : "submission_key=$1::uuid"} FOR UPDATE`,
+          reportId || submissionKey);
         let id = reportId;
-        if (id) {
-          const existing = await tx.$queryRawUnsafe("SELECT id,created_by_id,initial_stage,workflow_version FROM petty_cash_expense_reports WHERE id=$1 FOR UPDATE", id);
-          if (!existing.length || Number(existing[0].created_by_id) !== userId || existing[0].initial_stage !== "draft") throw new RouteError("not_allowed", 403);
-          if (Number(existing[0].workflow_version) !== Number(body.expectedVersion)) throw new RouteError("workflow_changed", 409);
-          await tx.$executeRawUnsafe("UPDATE petty_cash_expense_reports SET report_name=$1,project_id=$2,draft_payload=$4::jsonb,workflow_version=workflow_version+1,updated_at=CURRENT_TIMESTAMP WHERE id=$3", reportName || "پیش‌نویس بدون نام", projectId, id, JSON.stringify(draftPayload));
-          await tx.$executeRawUnsafe("DELETE FROM petty_cash_expenses WHERE expense_report_id=$1 AND stage='draft'", id);
+        if (existing || reportId) {
+          if (!existing || Number(existing.created_by_id) !== userId || existing.initial_stage !== "draft") throw new RouteError("not_allowed", 403);
+          id = Number(existing.id);
+          const version = Number(existing.workflow_version);
+          const sameEditor = sequence && existing.writer === submissionKey;
+          if (sameEditor && sequence === Number(existing.sequence)) return { id, stage: "draft", version };
+          if (sameEditor ? sequence < Number(existing.sequence) : !reportId || version !== Number(body.expectedVersion)) {
+            throw new RouteError("workflow_changed", 409);
+          }
+          const reuseRows = body.reuseRows === true;
+          if (reuseRows && !sameEditor) throw new RouteError("workflow_changed", 409);
+          await tx.$executeRawUnsafe(`UPDATE petty_cash_expense_reports SET report_name=$1,project_id=$2,
+            draft_payload=CASE WHEN $5::boolean THEN jsonb_set($4::jsonb, '{rows}', draft_payload->'rows') ELSE $4::jsonb END,
+            workflow_version=workflow_version+1,updated_at=CURRENT_TIMESTAMP WHERE id=$3`,
+            reportName.slice(0, 180) || "پیش‌نویس بدون نام", projectId, id, JSON.stringify(draftPayload), reuseRows);
+          // Only legacy drafts may still have rows in the expense ledger.
+          if (!existing.writer) await tx.$executeRawUnsafe("DELETE FROM petty_cash_expenses WHERE expense_report_id=$1 AND stage='draft'", id);
         } else {
           const inserted = await tx.$queryRawUnsafe(`INSERT INTO petty_cash_expense_reports
             (report_name,project_id,created_by_id,submission_key,initial_stage,review_history,draft_payload)
-            VALUES ($1,$2,$3,$4::uuid,'draft','[]'::jsonb,$5::jsonb) RETURNING id`, reportName || "پیش‌نویس بدون نام", projectId, userId, submissionKey, JSON.stringify(draftPayload));
+            VALUES ($1,$2,$3,$4::uuid,'draft','[]'::jsonb,$5::jsonb) RETURNING id`, reportName.slice(0, 180) || "پیش‌نویس بدون نام", projectId, userId, submissionKey, JSON.stringify(draftPayload));
           id = Number(inserted[0].id);
         }
-        await tx.$executeRawUnsafe(`INSERT INTO petty_cash_expenses
-          (project_id,expense_date,description,budget_code,amount,currency_type_id,currency_name,currency_amount,exchange_rate,created_by_id,file_name,file_url,files,expense_report_id,stage)
-          SELECT $1,x."expenseDate",x.description,x."budgetCode",x.amount::bigint,x."currencyTypeId"::int,x."currencyName",x."currencyAmount"::numeric,x."exchangeRate"::bigint,$2,x."fileName",x."fileUrl",x.files,$3,'draft'
-          FROM jsonb_to_recordset($4::jsonb) AS x("expenseDate" text,description text,"budgetCode" text,amount text,"currencyTypeId" text,"currencyName" text,"currencyAmount" text,"exchangeRate" text,"fileName" text,"fileUrl" text,files jsonb)`,
-        projectId, userId, id, JSON.stringify(expenses.map((expense) => ({ ...expense, amount: String(expense.amount), exchangeRate: String(expense.exchangeRate) }))));
-        return { id, stage: "draft", version: reportId ? Number(body.expectedVersion) + 1 : 1 };
+
+        return { id, stage: "draft", version: existing ? Number(existing.workflow_version) + 1 : 1 };
       });
       return json({ ok: true, item: report }, reportId ? 200 : 201);
     }
@@ -641,24 +656,23 @@ async function handlePOST(request) {
       if (!Number.isInteger(projectId) || projectId <= 0 || !reportName || reportName.length > 180 ||
         !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(submissionKey)) return json({ error: "invalid_report" }, 400);
       const entries = Array.isArray(body.items) ? body.items : [];
-      if (!entries.length || entries.length > 500) return json({ error: "at_least_one_expense_required" }, 400);
-      const allExpenses = entries.map((entry) => ({
-        selected: body.draftReportId ? entry.selected === true : true,
+      const selected = entries.filter((entry) => !body.draftReportId || entry.selected === true);
+      if (!selected.length || selected.length > 500) return json({ error: "at_least_one_expense_required" }, 400);
+      const remainingExpenses = body.draftReportId ? draftRows(entries.filter((entry) => entry.selected !== true)) : [];
+      const expenses = selected.map((entry) => ({
+        entryMode: entry.entryMode,
         expenseDate: normalizeDigits(entry.expenseDate).trim(), description: String(entry.description || "").trim(),
         budgetCode: String(entry.budgetCode || "").trim(), ...expenseMoney(entry),
         files: expenseFiles(entry),
       }));
-      const expenses = allExpenses.filter((expense) => expense.selected);
-      const remainingExpenses = allExpenses.filter((expense) => !expense.selected);
-      if (!expenses.length) return json({ error: "at_least_one_expense_required" }, 400);
-      if (allExpenses.some((expense) => !/^\d{4}[/-](0[1-9]|1[0-2])[/-](0[1-9]|[12]\d|3[01])$/.test(expense.expenseDate) ||
-        !expense.description || expense.budgetCode.length > 80 || !expense.valid || expense.amount <= 0n || expense.amount > 9223372036854775807n ||
+      if (expenses.some((expense) => !/^\d{4}[/-](0[1-9]|1[0-2])[/-](0[1-9]|[12]\d|3[01])$/.test(expense.expenseDate) ||
+        (expense.entryMode === "expense" && !expense.budgetCode) || !expense.description || expense.budgetCode.length > 80 || !expense.valid || expense.amount <= 0n || expense.amount > 9223372036854775807n ||
         !validExpenseFiles(expense.files))) return json({ error: "required_expense_fields" }, 400);
-      const currencyIds = [...new Set(allExpenses.map((expense) => expense.currencyTypeId).filter(Boolean))];
+      const currencyIds = [...new Set(expenses.map((expense) => expense.currencyTypeId).filter(Boolean))];
       const currencies = currencyIds.length ? await prisma.currencyType.findMany({ where: { id: { in: currencyIds } }, select: { id: true, title: true } }) : [];
       if (currencies.length !== currencyIds.length || currencies.some((currency) => /ریال|rial|﷼/i.test(currency.title))) return json({ error: "invalid_currency" }, 400);
       const currencyNames = new Map(currencies.map((currency) => [currency.id, currency.title]));
-      allExpenses.forEach((expense) => { expense.currencyName = expense.currencyTypeId ? currencyNames.get(expense.currencyTypeId) : "ریال"; expense.fileName = expense.files[0].name; expense.fileUrl = expense.files[0].url; });
+      expenses.forEach((expense) => { expense.currencyName = expense.currencyTypeId ? currencyNames.get(expense.currencyTypeId) : "ریال"; expense.fileName = expense.files[0].name; expense.fileUrl = expense.files[0].url; });
       const roster = await workflowRoster();
       const initialStage = roster.finance.some((user) => user.id === userId) ? "management" : "planning";
       if (!roster[initialStage].length) return json({ error: "workflow_recipients_missing" }, 400);
@@ -676,7 +690,7 @@ async function handlePOST(request) {
         const reportAmount = expenses.reduce((sum, expense) => sum + expense.amount, 0n);
         if (availableAmount <= 0n) throw new RouteError("petty_cash_balance_unavailable", 400);
         if (reportAmount > availableAmount) throw new RouteError("petty_cash_balance_exceeded", 400);
-        const codes = [...new Set(allExpenses.map((expense) => expense.budgetCode).filter(Boolean))];
+        const codes = [...new Set(expenses.map((expense) => expense.budgetCode).filter(Boolean))];
         const budgets = await tx.costBreakdownItem.findMany({ where: { projectId, budgetCode: { in: codes } }, select: { budgetCode: true } });
         if (codes.some((code) => !budgets.some((budget) => budget.budgetCode === code))) throw new RouteError("budget_code_not_found", 400);
         if (body.draftReportId) {
@@ -686,12 +700,9 @@ async function handlePOST(request) {
           if (Number(drafts[0].workflow_version) !== Number(body.expectedVersion)) throw new RouteError("workflow_changed", 409);
           await tx.$executeRawUnsafe("DELETE FROM petty_cash_expenses WHERE expense_report_id=$1 AND stage='draft'", draftId);
           if (remainingExpenses.length) {
-            await tx.$executeRawUnsafe("UPDATE petty_cash_expense_reports SET report_name=$1::text,project_id=$2,draft_payload=jsonb_build_object('reportName',$1::text),workflow_version=workflow_version+1,updated_at=CURRENT_TIMESTAMP WHERE id=$3", reportName, projectId, draftId);
-            await tx.$executeRawUnsafe(`INSERT INTO petty_cash_expenses
-              (project_id,expense_date,description,budget_code,amount,currency_type_id,currency_name,currency_amount,exchange_rate,created_by_id,file_name,file_url,files,expense_report_id,stage)
-              SELECT $1,x."expenseDate",x.description,x."budgetCode",x.amount::bigint,x."currencyTypeId"::int,x."currencyName",x."currencyAmount"::numeric,x."exchangeRate"::bigint,$2,x."fileName",x."fileUrl",x.files,$3,'draft'
-              FROM jsonb_to_recordset($4::jsonb) AS x("expenseDate" text,description text,"budgetCode" text,amount text,"currencyTypeId" text,"currencyName" text,"currencyAmount" text,"exchangeRate" text,"fileName" text,"fileUrl" text,files jsonb)`,
-            projectId, userId, draftId, JSON.stringify(remainingExpenses.map((expense) => ({ ...expense, amount: String(expense.amount), exchangeRate: String(expense.exchangeRate) }))));
+            await tx.$executeRawUnsafe(`UPDATE petty_cash_expense_reports SET report_name=$1,project_id=$2,
+              draft_payload=$4::jsonb,workflow_version=workflow_version+1,updated_at=CURRENT_TIMESTAMP WHERE id=$3`,
+              reportName, projectId, draftId, JSON.stringify({ reportName, rows: remainingExpenses }));
           } else {
             await tx.$executeRawUnsafe("DELETE FROM petty_cash_expense_reports WHERE id=$1 AND created_by_id=$2 AND initial_stage='draft'", draftId, userId);
           }
@@ -1050,8 +1061,9 @@ async function handleDELETE(request) {
       const reportId = Number(body.reportId);
       if (!Number.isInteger(reportId) || reportId <= 0) return json({ error: "invalid_input" }, 400);
       const deleted = await prisma.$transaction(async (tx) => {
-        const rows = await tx.$queryRawUnsafe("SELECT id FROM petty_cash_expense_reports WHERE id=$1 AND created_by_id=$2 AND initial_stage='draft' FOR UPDATE", reportId, userId);
+        const rows = await tx.$queryRawUnsafe("SELECT id,workflow_version FROM petty_cash_expense_reports WHERE id=$1 AND created_by_id=$2 AND initial_stage='draft' FOR UPDATE", reportId, userId);
         if (!rows.length) return false;
+        if (Number(rows[0].workflow_version) !== Number(body.expectedVersion)) throw new RouteError("workflow_changed", 409);
         await tx.$executeRawUnsafe("DELETE FROM petty_cash_expenses WHERE expense_report_id=$1 AND stage='draft'", reportId);
         await tx.$executeRawUnsafe("DELETE FROM petty_cash_expense_reports WHERE id=$1 AND created_by_id=$2 AND initial_stage='draft'", reportId, userId);
         return true;
