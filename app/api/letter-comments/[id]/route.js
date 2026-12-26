@@ -77,3 +77,27 @@ export const POST = notifyAfter("letters", async (request, ctx) => {
   });
   return Response.json({ item }, { status: 201 });
 });
+
+export async function DELETE(request, ctx) {
+  if (request.headers.get("content-type")?.split(";")[0] !== "application/json") return error("invalid_request");
+  const viewer = await context(request, ctx);
+  if (!viewer) return error("not_found", 404);
+  const id = (await request.json().catch(() => null))?.id;
+  if (!validId(id)) return error("invalid_comment");
+  const { letter, user } = viewer;
+  return prisma.$transaction(async tx => {
+    // Lock before checking replies: an insert takes a foreign-key lock on
+    // this row, and deleting a parent would otherwise cascade to its replies.
+    const [own] = await tx.$queryRaw`
+      SELECT id FROM letter_comments
+      WHERE id=${id} AND letter_id=${letter.id} AND author_id=${user.id}
+      FOR UPDATE`;
+    if (!own) return error("not_found", 404);
+    const reply = await tx.letterComment.findFirst({ where: { parentId: id }, select: { id: true } });
+    if (reply) return error("has_replies", 409);
+    await tx.letterComment.delete({ where: { id } });
+    await tx.notification.deleteMany({ where: { entityType: "letter_comment", entityId: id } });
+    await tx.$queryRaw`SELECT pg_notify('ips_inbox', '{"source":"letters"}')::text`;
+    return Response.json({ ok: true });
+  }, { isolationLevel: "ReadCommitted" });
+}
