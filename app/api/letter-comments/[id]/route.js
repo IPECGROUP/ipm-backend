@@ -5,6 +5,7 @@ import { notifyAfter } from "@/lib/notificationEvents";
 
 const identity = { id: true, name: true, username: true };
 const include = { author: { select: identity } };
+const canDeleteAny = user => ["nouri", "marandi"].includes(user.username.toLowerCase());
 const validId = id => Number.isInteger(id) && id > 0 && id <= 2147483647;
 const error = (message, status = 400) => Response.json({ error: message }, { status });
 
@@ -38,7 +39,7 @@ export async function GET(request, ctx) {
     prisma.letterComment.findMany({ where: { letterId: viewer.letter.id }, include, orderBy: { id: "asc" } }),
     directory(viewer.letter),
   ]);
-  return Response.json({ items, users });
+  return Response.json({ items, users, canDeleteAny: canDeleteAny(viewer.user) });
 }
 
 export const POST = notifyAfter("letters", async (request, ctx) => {
@@ -88,13 +89,19 @@ export async function DELETE(request, ctx) {
   return prisma.$transaction(async tx => {
     // Lock before checking replies: an insert takes a foreign-key lock on
     // this row, and deleting a parent would otherwise cascade to its replies.
-    const [own] = await tx.$queryRaw`
-      SELECT id FROM letter_comments
-      WHERE id=${id} AND letter_id=${letter.id} AND author_id=${user.id}
+    const [comment] = await tx.$queryRaw`
+      SELECT author_id FROM letter_comments
+      WHERE id=${id} AND letter_id=${letter.id}
       FOR UPDATE`;
-    if (!own) return error("not_found", 404);
-    const reply = await tx.letterComment.findFirst({ where: { parentId: id }, select: { id: true } });
-    if (reply) return error("has_replies", 409);
+    if (!comment) return error("not_found", 404);
+    if (canDeleteAny(user)) {
+      // Preserve direct replies as independent threads, including their descendants.
+      await tx.letterComment.updateMany({ where: { parentId: id }, data: { parentId: null } });
+    } else {
+      if (comment.author_id !== user.id) return error("not_found", 404);
+      const reply = await tx.letterComment.findFirst({ where: { parentId: id }, select: { id: true } });
+      if (reply) return error("has_replies", 409);
+    }
     await tx.letterComment.delete({ where: { id } });
     await tx.notification.deleteMany({ where: { entityType: "letter_comment", entityId: id } });
     await tx.$queryRaw`SELECT pg_notify('ips_inbox', '{"source":"letters"}')::text`;
