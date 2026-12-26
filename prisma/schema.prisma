@@ -185,6 +185,7 @@ model User {
   roles    UserRoleMap[]
   sessions Session[]
   notifications Notification[]
+  letterComments LetterComment[]
   pushSubscriptions PushSubscription[]
   units    UserUnit[]
 
@@ -392,6 +393,7 @@ model UserUnit {
 
 model Letter {
   id Int @id @default(autoincrement())
+  comments LetterComment[]
 
   kind String
 
@@ -622,6 +624,23 @@ model LiquidityAllocation {
   @@index([createdAt])
   @@index([batchId])
   @@map("liquidity_allocations")
+}
+
+model LetterComment {
+  id Int @id @default(autoincrement())
+  letterId Int @map("letter_id")
+  letter Letter @relation(fields: [letterId], references: [id], onDelete: Cascade)
+  authorId Int? @map("author_id")
+  author User? @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  parentId Int? @map("parent_id")
+  parent LetterComment? @relation("Replies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies LetterComment[] @relation("Replies")
+  body String
+  mentions Json
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([letterId, id])
+  @@map("letter_comments")
 }
 
 model Notification {
