@@ -12,6 +12,7 @@ import { logSessionEnd, logSessionStart } from "../../../../lib/sessionActivityL
 import { cleanupExpiredSessions, isSessionExpired, requestMetadata, SESSION_ABSOLUTE_TIMEOUT_SECONDS, SESSION_IDLE_TIMEOUT_SECONDS, sessionExpiresAt, touchSession } from "../../../../lib/security";
 
 const COOKIE_NAME = "ipm_session";
+const REMEMBER_SECONDS = 14 * 24 * 60 * 60;
 const SUPER_ADMIN_USERNAME = "ali";
 const SUPER_ADMIN_ACCESS = "system:super-admin";
 // BCrypt hash for the requested hard-coded password. Keeping the hash rather
@@ -247,8 +248,10 @@ async function handleLogin(request) {
 
   const token = crypto.randomBytes(32).toString("hex");
   const now = Date.now();
-  const idleExpiresAt = new Date(now + SESSION_IDLE_TIMEOUT_SECONDS * 1000);
-  const absoluteExpiresAt = new Date(now + SESSION_ABSOLUTE_TIMEOUT_SECONDS * 1000);
+  const remember = body.remember === true;
+  const duration = remember ? REMEMBER_SECONDS : SESSION_ABSOLUTE_TIMEOUT_SECONDS;
+  const absoluteExpiresAt = new Date(now + duration * 1000);
+  const idleExpiresAt = remember ? absoluteExpiresAt : new Date(now + SESSION_IDLE_TIMEOUT_SECONDS * 1000);
 
   // ✅ session token را داخل id ذخیره می‌کنیم (چون مدل شما token ندارد)
   await prisma.session.create({
@@ -270,11 +273,11 @@ async function handleLogin(request) {
     sameSite: "lax",
     secure: isHttpsRequest(request),
     path: "/",
-    ...(body.remember === true ? { maxAge: SESSION_ABSOLUTE_TIMEOUT_SECONDS } : {}),
+    ...(remember ? { maxAge: duration } : {}),
   });
   await logSessionStart(token, user.id);
 
-  await writeAuditLog({ request, actor: user, action: "login_success", details: { absoluteSessionHours: SESSION_ABSOLUTE_TIMEOUT_SECONDS / 3600 } });
+  await writeAuditLog({ request, actor: user, action: "login_success", details: { absoluteSessionHours: duration / 3600 } });
 
   return json({ ok: true, user: await safeUser(user), expiresAt: idleExpiresAt.toISOString(), absoluteExpiresAt: absoluteExpiresAt.toISOString() });
 }

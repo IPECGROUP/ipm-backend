@@ -7,20 +7,14 @@ const mockModules = new Map([
   ["next/headers", "export const cookies = async () => globalThis.__loginTest.jar;"],
   ["../../../../lib/auditLog", "export const writeAuditLog = async (entry) => { globalThis.__loginTest.audit.push(entry); };"],
   ["../../../../lib/sessionActivityLog", "export const logSessionStart = async () => {}; export const logSessionEnd = async () => {};"],
-  ["../../../../lib/security", `
-    export const SESSION_IDLE_TIMEOUT_SECONDS = 1800;
-    export const SESSION_ABSOLUTE_TIMEOUT_SECONDS = 28800;
-    export const requestMetadata = (request) => ({ ip: request.headers.get("x-test-ip"), userAgent: "test" });
-    export const cleanupExpiredSessions = async () => {};
-    export const isSessionExpired = () => false;
-    export const sessionExpiresAt = () => null;
-    export const touchSession = async (session) => session;
-  `],
+  ["../../../../lib/hrSupply", "export const isHrSupplyMember = async () => false;"],
+  ["next/server", "export const NextResponse = Response;"],
 ]);
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    const source = mockModules.get(specifier);
+    if (specifier === "../../../../lib/security") return nextResolve(new URL("../lib/security.js", import.meta.url).href, context);
+    const source = mockModules.get(specifier) || mockModules.get(specifier.replace(/^\.\//, "../../../../lib/"));
     if (source) return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
     return nextResolve(specifier, context);
   },
@@ -29,9 +23,19 @@ registerHooks({
 const state = {
   prisma: {
     user: { findFirst: async () => state.user },
-    session: { create: async (value) => { state.sessions.push(value); return value; } },
+    session: {
+      findMany: async () => [],
+      deleteMany: async ({ where }) => { if (where.id) state.sessions = state.sessions.filter(s => s.data.id !== where.id); },
+      delete: async ({ where }) => { state.sessions = state.sessions.filter(s => s.data.id !== where.id); },
+      findUnique: async ({ where }) => {
+        const session = state.sessions.find(s => s.data.id === where.id);
+        return session ? { ...session.data, user: state.user } : null;
+      },
+      update: async ({ data }) => Object.assign(state.sessions[0].data, data),
+      create: async (value) => { state.sessions.push(value); return value; },
+    },
   },
-  jar: { set: (...args) => state.cookies.push(args) },
+  jar: { get: () => ({ value: state.cookies.at(-1)?.[1] }), set: (...args) => state.cookies.push(args) },
   audit: [],
   cookies: [],
   sessions: [],
@@ -39,7 +43,7 @@ const state = {
 };
 globalThis.__loginTest = state;
 
-const { POST } = await import("../app/api/auth/[...action]/route.js");
+const { GET, POST } = await import("../app/api/auth/[...action]/route.js");
 process.env.CAPTCHA_ENFORCEMENT_ENABLED = "false";
 
 let sequence = 0;
@@ -50,11 +54,11 @@ function reset() {
   state.user = { id: 42, username: `user-${++sequence}`, password: "correct", isActive: true, role: "user", access: [] };
 }
 
-async function login({ token = `token-${++sequence}`, password = "correct", username = state.user.username, ip = `192.0.2.${++sequence}`, host = "ips.ipec.com", action = "login" } = {}) {
+async function login({ remember, token = `token-${++sequence}`, password = "correct", username = state.user.username, ip = `192.0.2.${++sequence}`, host = "ips.ipec.com", action = "login" } = {}) {
   const request = new Request(`https://${host}/api/auth/${action}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Host: host, "x-test-ip": ip },
-    body: JSON.stringify({ username, password, captchaToken: token }),
+    headers: { "Content-Type": "application/json", Host: host, "x-real-ip": ip },
+    body: JSON.stringify({ username, password, remember, captchaToken: token }),
   });
   const response = await POST(request, { params: { action: [action] } });
   return { status: response.status, body: await response.json() };
@@ -104,3 +108,36 @@ test("independent test-login remains available without issuing a session", async
   assert.equal(state.sessions.length, 0);
 });
 
+
+test("remember persists across inactivity, respects the deadline and ends on logout", async (t) => {
+  reset();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const me = async () => (await GET(new Request("https://ips.ipec.com/api/auth/me"), { params: { action: ["me"] } })).json();
+  assert.equal((await login({ remember: true })).status, 200);
+  const duration = 14 * 86400;
+  assert.equal(state.cookies[0][2].maxAge, duration);
+  assert.equal(state.cookies[0][2].httpOnly, true);
+  const deadline = Date.now() + duration * 1000;
+  t.mock.timers.tick(86400000);
+  const restored = await me();
+  assert.equal(restored.user.id, state.user.id);
+  assert.equal(Date.parse(restored.expiresAt), deadline);
+  t.mock.timers.tick(deadline - Date.now());
+  assert.equal((await me()).user, null);
+
+  await login({ remember: true });
+  const id = state.cookies.at(-1)[1];
+  await POST(new Request("https://ips.ipec.com/api/auth/logout", { method: "POST" }), { params: { action: ["logout"] } });
+  assert.equal(state.cookies.at(-1)[2].maxAge, 0);
+  assert.ok(!state.sessions.some(s => s.data.id === id));
+  assert.equal((await me()).user, null);
+});
+
+test("normal login keeps session-only cookie and existing timeouts", async () => {
+  reset();
+  await login({ remember: false });
+  const s = state.sessions[0].data;
+  assert.equal(state.cookies[0][2].maxAge, undefined);
+  assert.equal(s.expiresAt - s.lastActivityAt, 1800000);
+  assert.equal(s.absoluteExpiresAt - s.lastActivityAt, 28800000);
+});
