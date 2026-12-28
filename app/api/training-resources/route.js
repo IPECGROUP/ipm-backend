@@ -62,9 +62,8 @@ export async function POST(request) {
     const category = String(body.category || "").trim().slice(0, 120);
     const rawLink = String(body.link || "").trim().slice(0, 2048);
     if (!title) return json({ error: "title_required" }, 400);
-    if (!rawLink) return json({ error: "link_required" }, 400);
-    const link = /^https?:\/\//i.test(rawLink) ? rawLink : `https://${rawLink}`;
-    try { new URL(link); } catch { return json({ error: "invalid_link" }, 400); }
+    const link = !rawLink || /^https?:\/\//i.test(rawLink) ? rawLink : `https://${rawLink}`;
+    try { if (link) new URL(link); } catch { return json({ error: "invalid_link" }, 400); }
     const relatedLetterIds = (Array.isArray(body.relatedLetterIds) ? body.relatedLetterIds : []).map(String).filter(Boolean).slice(0, 100);
     const tagIds = [...new Set((Array.isArray(body.tagIds) ? body.tagIds : []).map(String).filter(Boolean))].slice(0, 100);
     const files = (Array.isArray(body.files) ? body.files : []).filter((file) => file && typeof file === "object" && file.url).slice(0, 30).map((file) => ({ name: String(file.name || "file").slice(0, 255), url: String(file.url).slice(0, 1000), size: Number(file.size || 0), type: String(file.type || "").slice(0, 120) }));
@@ -93,9 +92,8 @@ export async function PATCH(request) {
     const rawLink = String(body.link || "").trim().slice(0, 2048);
     if (!id) return json({ error: "id_required" }, 400);
     if (!title) return json({ error: "title_required" }, 400);
-    if (!rawLink) return json({ error: "link_required" }, 400);
-    const link = /^https?:\/\//i.test(rawLink) ? rawLink : `https://${rawLink}`;
-    try { new URL(link); } catch { return json({ error: "invalid_link" }, 400); }
+    const link = !rawLink || /^https?:\/\//i.test(rawLink) ? rawLink : `https://${rawLink}`;
+    try { if (link) new URL(link); } catch { return json({ error: "invalid_link" }, 400); }
     const relatedLetterIds = (Array.isArray(body.relatedLetterIds) ? body.relatedLetterIds : []).map(String).filter(Boolean).slice(0, 100);
     const tagIds = [...new Set((Array.isArray(body.tagIds) ? body.tagIds : []).map(String).filter(Boolean))].slice(0, 100);
     const files = (Array.isArray(body.files) ? body.files : []).filter((file) => file && typeof file === "object" && file.url).slice(0, 30).map((file) => ({ name: String(file.name || "file").slice(0, 255), url: String(file.url).slice(0, 1000), size: Number(file.size || 0), type: String(file.type || "").slice(0, 120) }));
