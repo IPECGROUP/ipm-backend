@@ -1149,7 +1149,12 @@ export async function GET(req, ctx) {
   const status = url.searchParams.get("status") || "";
   const q = url.searchParams.get("q") || "";
   const view = url.searchParams.get("view") || ""; // mine | inbox
-  const workflowView = url.searchParams.get("workflowView") === "1";
+  const allRequestsView = !viewer && !view && url.searchParams.get("allRequests") === "1";
+  if (allRequestsView) {
+    const allDenied = await requirePagePermission(req, "درخواست پرداخت", "همه درخواست‌ها");
+    if (allDenied) return allDenied;
+  }
+  const workflowView = allRequestsView || url.searchParams.get("workflowView") === "1";
 
   const where = {
     AND: [paymentRequestOnlyWhere],
@@ -1221,7 +1226,7 @@ export async function GET(req, ctx) {
     });
     const isMine = r.createdById === userId;
     const wasInvolved = wasInvolvedInRequest(r, userId, visibilityContext);
-    const canView = assignedToViewer || wasInvolved;
+    const canView = allRequestsView || assignedToViewer || wasInvolved;
     const canAct = (!workflowView && uctx.isSuperAdmin) || assignedToViewer;
     const isBeneficiary = isPaymentBeneficiary(r, userId, legacyNames);
     return { row: r, canAct, isMine, wasInvolved, canView, isBeneficiary };
