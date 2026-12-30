@@ -1,4 +1,5 @@
 import { beneficiarySummary, isPaymentBeneficiary, paymentHistory, paymentHistoryMatches, uniqueLegacyNames } from "../../../../lib/paymentRequestVisibility";
+import { sharesCreatorUnit } from "../../../../lib/supplyRequestVisibility";
 import { InboxContext, notifyAfter } from "../../../../lib/notificationEvents";
 import { canDeleteFinancialRecords } from "../../../../lib/deleteAccess";
 // app/api/requests/[[...slug]]/route.js
@@ -962,6 +963,10 @@ async function getUserContext(req, userId) {
       ...unitRoleRows.map((row) => row?.unit?.name).filter(Boolean),
     ])
   );
+  const unitIds = new Set([
+    ...(userUnits || []).map((row) => Number(row?.unitId ?? row?.unit?.id)).filter(Boolean),
+    ...unitRoleRows.map((row) => Number(row?.unitId)).filter(Boolean),
+  ]);
   const userUnitNames = Array.from(new Set((userUnits || []).flatMap((row) => workflowUnitValues(row?.unit))));
   const roleUnitNames = Array.from(
     new Set([
@@ -1011,6 +1016,7 @@ async function getUserContext(req, userId) {
     roleName: Array.from(new Set(roleNames)).join("، ") || "نامشخص",
     unitKind,
     unitKinds,
+    unitIds,
     unitNames,
     userUnitNames,
     roleUnitNames,
@@ -1115,9 +1121,20 @@ export async function GET(req, ctx) {
     const id = Number(slug[0]);
     if (!Number.isFinite(id)) return json({ error: "invalid_id" }, 400);
 
+    const unitLinks = { select: { unitId: true } };
     const row = await prisma.paymentRequest.findUnique({
       where: { id },
-      include: { createdBy: { select: { name: true, username: true, email: true } } },
+      include: {
+        createdBy: {
+          select: {
+            name: true,
+            username: true,
+            email: true,
+            units: unitLinks,
+            roles: { select: { role: { select: { units: unitLinks } } } },
+          },
+        },
+      },
     });
     if (!row || isSupplyRequest(row)) return json({ error: "not_found" }, 404);
     const assignedToViewer = canActOnStep({
@@ -1129,9 +1146,10 @@ export async function GET(req, ctx) {
       isFinanceAppointmentMember: uctx.isFinanceAppointmentMember,
     });
     // دسترسی مدیریتی نباید کارتابل مرحله‌ای را دور بزند. مشاهدهٔ درخواست
-    // فقط برای عضو مرحلهٔ جاری یا فردی است که قبلاً در همان درخواست درگیر بوده.
+    // برای عضو مرحلهٔ جاری، فرد درگیر در گردش‌کار، یا هم‌واحدِ ثبت‌کننده است.
     const legacyNames = await uniqueLegacyNames(prisma, [row], userId, uctx, normalizeFaText);
-    const canView = assignedToViewer || wasInvolvedInRequest(row, userId, { ...uctx, legacyNames });
+    const sameUnitAsCreator = sharesCreatorUnit(row.createdBy, uctx.unitIds);
+    const canView = assignedToViewer || wasInvolvedInRequest(row, userId, { ...uctx, legacyNames }) || sameUnitAsCreator;
     const isBeneficiary = isPaymentBeneficiary(row, userId, legacyNames);
     if (!canView && isBeneficiary) return json({ item: beneficiarySummary(normalizeOut(row)) });
     if (!canView) return json({ error: "forbidden" }, 403);
@@ -1155,6 +1173,17 @@ export async function GET(req, ctx) {
     if (allDenied) return allDenied;
   }
   const workflowView = allRequestsView || url.searchParams.get("workflowView") === "1";
+  const includeUnitRequests = !viewer && !view && !allRequestsView && workflowView;
+  const unitLinks = { select: { unitId: true } };
+  const createdBySelect = {
+    name: true,
+    username: true,
+    email: true,
+    ...(includeUnitRequests ? {
+      units: unitLinks,
+      roles: { select: { role: { select: { units: unitLinks } } } },
+    } : {}),
+  };
 
   const where = {
     AND: [paymentRequestOnlyWhere],
@@ -1197,7 +1226,7 @@ export async function GET(req, ctx) {
     rows = await prisma.paymentRequest.findMany({
       ...listOptions,
       include: {
-        createdBy: { select: { name: true, username: true, email: true } },
+        createdBy: { select: createdBySelect },
         project: { select: { name: true, code: true } },
       },
     });
@@ -1208,7 +1237,7 @@ export async function GET(req, ctx) {
     console.error("payment_requests_project_include_fallback", error);
     rows = await prisma.paymentRequest.findMany({
       ...listOptions,
-      include: { createdBy: { select: { name: true, username: true, email: true } } },
+      include: { createdBy: { select: createdBySelect } },
     });
   }
 
@@ -1226,7 +1255,8 @@ export async function GET(req, ctx) {
     });
     const isMine = r.createdById === userId;
     const wasInvolved = wasInvolvedInRequest(r, userId, visibilityContext);
-    const canView = allRequestsView || assignedToViewer || wasInvolved;
+    const sameUnitAsCreator = includeUnitRequests && sharesCreatorUnit(r.createdBy, uctx.unitIds);
+    const canView = allRequestsView || assignedToViewer || wasInvolved || sameUnitAsCreator;
     const canAct = (!workflowView && uctx.isSuperAdmin) || assignedToViewer;
     const isBeneficiary = isPaymentBeneficiary(r, userId, legacyNames);
     return { row: r, canAct, isMine, wasInvolved, canView, isBeneficiary };
