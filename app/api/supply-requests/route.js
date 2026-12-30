@@ -2,7 +2,7 @@ import { InboxContext, notifyAfter } from "../../../lib/notificationEvents";
 import { getAuthenticatedUser } from "../../../lib/security";
 import { supplyDelegatedUserId } from "../../../lib/supplyDelegation";
 import { hrSupplyRecipients, isHrSupplyMember } from "../../../lib/hrSupply";
-import { participatedInSupplyRequest } from "../../../lib/supplyRequestVisibility";
+import { participatedInSupplyRequest, sharesCreatorUnit } from "../../../lib/supplyRequestVisibility";
 import { canDeleteFinancialRecords } from "../../../lib/deleteAccess";
 import { NextResponse } from "next/server";
 import { prisma } from "../../../lib/prisma";
@@ -458,7 +458,8 @@ async function creatorContext(userId) {
   const roleName = roleNames.join("، ") || "نامشخص";
   const isProjectControlMember = [...userUnits, ...unitRoleRows].some((row) => isProjectControlUnit(row.unit));
   const workflowUnitNames = [...userUnits, ...unitRoleRows].flatMap((row) => workflowUnitValues(row.unit));
-  return { user, userName, unitName, roleName, unitNames, workflowUnitNames, roleNames, isProjectControlMember };
+  const unitIds = new Set([...userUnits, ...unitRoleRows].map((link) => link.unitId).filter(Boolean));
+  return { user, userName, unitName, roleName, unitNames, unitIds, workflowUnitNames, roleNames, isProjectControlMember };
 }
 
 async function userRoleAndUnitContext(userId) {
@@ -741,8 +742,8 @@ export async function GET(req, ctx) {
   if (denied && !hrRequester) return denied;
   const allRequestsView = url.searchParams.get("allRequests") === "1";
   if (allRequestsView) {
-    const financialDenied = await requirePagePermission(req, "پیش‌بینی جریان نقدی", "داشبورد مدیریت مالی");
-    if (financialDenied) return financialDenied;
+    const allDenied = await requirePagePermission(req, "درخواست تأمین", "همه درخواست‌ها");
+    if (allDenied) return allDenied;
   }
   try {
     const userId = viewer?.id ?? hrRequester?.id ?? await getUserId(req);
@@ -788,6 +789,10 @@ export async function GET(req, ctx) {
     const { mainAdmin, user } = await userContext(userId);
     const canEditAll = canEditAllSupplyRequests(user);
     const ownerOnly = url.searchParams.get("owner") === "me";
+    const cartableOnly = url.searchParams.get("cartable") === "1";
+    const includeUnitRequests = !viewer && !dashboardView && !ownerOnly && !cartableOnly &&
+      !allRequestsView && url.searchParams.get("workflowView") === "1";
+    const unitLinks = { select: { unitId: true } };
     const search = cleanText(url.searchParams.get("search") || "", 120);
     const requestedPage = Number(url.searchParams.get("page") || 1);
     const requestedPageSize = Number(url.searchParams.get("pageSize") || (ownerOnly ? 50 : 500));
@@ -811,7 +816,13 @@ export async function GET(req, ctx) {
       prisma.paymentRequest.findMany({
         where,
         include: {
-          createdBy: { select: { name: true, username: true, email: true } },
+          createdBy: { select: {
+            name: true, username: true, email: true,
+            ...(includeUnitRequests ? {
+              units: unitLinks,
+              roles: { select: { role: { select: { units: unitLinks } } } },
+            } : {}),
+          } },
           currentAssigneeUser: { select: { name: true, username: true, email: true } },
           currencyType: { select: { id: true, title: true } },
         },
@@ -860,9 +871,8 @@ export async function GET(req, ctx) {
 
     const userCtx = await userRoleAndUnitContext(userId);
     const isPlanningMember = isProjectControlContext(userCtx);
-    const cartableOnly = url.searchParams.get("cartable") === "1";
     const participantIds = [Number(userId), delegatedUserId].filter(Boolean);
-    const actionParticipantRequestIds = cartableOnly
+    const actionParticipantRequestIds = cartableOnly || allRequestsView
       ? new Set()
       : await supplyActionRequestIdsForUser(participantIds, rows.map((row) => row.id));
     const canDelete = await canDeleteFinancialRecords(userId);
@@ -872,6 +882,8 @@ export async function GET(req, ctx) {
         const canAct = canActOnSupplyStep({ row, userId, userCtx, mainAdmin }) || (delegatedAssignee && canActOnSupplyStep({ row, userId: delegatedUserId }));
         return canAct && (Number(row.currentAssigneeUserId) === Number(userId) || delegatedAssignee);
       }
+      if (allRequestsView) return true;
+      if (includeUnitRequests && sharesCreatorUnit(row.createdBy, userCtx.unitIds)) return true;
       return participantIds.some((id) => participatedInSupplyRequest(row, id)) ||
         actionParticipantRequestIds.has(Number(row.id));
     });
